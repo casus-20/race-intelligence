@@ -48,7 +48,7 @@ st.set_page_config(
 # HİPODROMLAR
 # ============================================================
 
-# TJK resmi programında kullanılan hipodromlar.
+# Worker V1'de tanımlı şehirler.
 # Arayüzde bunların tamamı gösterilmez; aşağıda seçilen tarih
 # için gerçekten programı olanlar otomatik olarak filtrelenir.
 ALL_CITIES = [
@@ -643,7 +643,7 @@ def load_program(
     city: str,
 ) -> Dict[str, Any]:
 
-    # TJK şehir kimlikleri doğrudan resmi şehir adıyla
+    # TJK/Worker şehir kimlikleri artık doğrudan resmi şehir adıyla
     # eşleşiyor. Elazığ <-> Şanlıurfa ters eşlemesi KULLANILMAMALI.
     # Özellikle 21/09/2026 gibi dinamik programlarda yanlış hipodrom
     # gösterilmesini önlemek için seçilen şehir aynen gönderilir.
@@ -868,7 +868,7 @@ def get_horse_number(
     )
 
     if value is not None:
-        # "9", "9.0", "9 -" gibi TJK varyasyonlarını güvenli biçimde çöz.
+        # "9", "9.0", "9 -" gibi TJK/Worker varyasyonlarını güvenli biçimde çöz.
         m = re.search(r"\d+", str(value))
         if m:
             try:
@@ -896,7 +896,7 @@ def get_horse_age(
     if text == "-":
         return "-"
 
-    # TJK bazı satırlarda kodları boşluklu verir (ör. "3y k d").
+    # Worker/TJK bazı satırlarda kodları boşluklu verir (ör. "3y k d").
     # Kodu yorumlayıp yanlış cinsiyet/ırk üretmek yerine yaş kısmını normalize ediyor,
     # TJK'nın geri kalan kodlarını aynen koruyoruz. Böylece veri uydurulmuyor.
     m = re.match(r"^(\d+)\s*y(?:\s+(.*))?$", text, flags=re.I)
@@ -1376,7 +1376,7 @@ def enrich_race_horses(
 
     ordered = [None] * total
     done = 0
-    # At geçmişi ve idman istekleri ayrı HTTP bağlantılarıyla alınır.
+    # 5 worker x (history + workouts) = at most ~10 upstream requests.
     with ThreadPoolExecutor(max_workers=min(5, total)) as executor:
         futures = [executor.submit(one, pair) for pair in enumerate(enriched)]
         for future in as_completed(futures):
@@ -1449,11 +1449,11 @@ def _format_tl(value: float) -> str:
 
 
 def _official_earnings_value(horse: Dict[str, Any], year: int | None = None) -> float:
-    """TJK'dan gelen resmi Kazanç değerini kullanır.
+    """Worker/TJK'dan gelen resmi Kazanç değerini kullanır.
 
     Öncelik:
       1) enrichment sırasında kaydedilen _tjk_total_earnings / _tjk_year_earnings
-      2) TJK'nın doğrudan döndürdüğü resmi alanlar
+      2) Worker'ın doğrudan döndürdüğü resmi alanlar
     Burada artık %20 tahmini yapılmaz.
     """
     if year is None:
@@ -2194,7 +2194,7 @@ def _rating_parse_date(value: Any) -> date | None:
 def _history_value(row: Any, keys: List[str]) -> Any:
     """Geçmiş yarış kaydında alanı derinlemesine ve güvenli biçimde bulur.
 
-    TJK bazı yanıtlarda tarih ve koşu sınıfını doğrudan satıra,
+    TJK/Worker bazı yanıtlarda tarih ve koşu sınıfını doğrudan satıra,
     bazılarında race/result/data gibi iç içe yapılara koyabiliyor. Önceki
     sürüm yalnızca bir seviye aradığı için tek geçmiş yarışı olan bazı
     atlarda GÜNCEL SINIF gereksiz yere boş kalabiliyordu.
@@ -3939,9 +3939,9 @@ def _race_prize_lines(race: Dict[str, Any]) -> tuple[str, str, str]:
     """TJK resmi koşu başlığındaki üç ikramiye satırını gerçek veriden çıkarır.
 
     Kaynak önceliği:
-    1) TJK'nın ayrı prize/breeder/owner alanları
-    2) TJK'nın meta alanları
-    3) TJK yanıtının meta.raw alanı. Günlük TJK program parser'ı koşu tablosundan
+    1) Worker'ın ayrı prize/breeder/owner alanları
+    2) Worker'ın meta alanları
+    3) Worker'ın meta.raw alanı. Günlük TJK program parser'ı koşu tablosundan
        hemen önceki ham başlığı burada korur; İkramiye / Yetiştirici Primi /
        At Sahibi Primi bölümleri bu metinden doğrudan okunur.
 
@@ -4247,7 +4247,7 @@ else:
                     })
                 with st.expander("🔧 GERÇEK VERİ TEKNİK DURUMU", expanded=True):
                     st.dataframe(debug_rows, use_container_width=True, hide_index=True)
-                    st.caption("Geçmiş 0 ise önce AtId ve TJK doğrudan bağlantısı ve ayrıştırma sonucu kontrol edilir.")
+                    st.caption("Geçmiş 0 ise önce AtId, sonra Worker/TJK doğrudan bağlantısı ve ayrıştırma sonucu kontrol edilir.")
         except Exception as exc:
             real_status.update(
                 label="❌ Gerçek TJK veri analizi başarısız",
