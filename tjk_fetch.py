@@ -246,7 +246,21 @@ def _parse_tjk_daily(html):
             no_match = re.match(r"^(\d{1,2})$", val("no"))
             if not no_match:
                 continue
-            name = re.sub(r"\s*Image.*$", "", val("name"), flags=re.I).strip()
+            # At adı hücresinde TJK; atın geçmiş koşu linkini, isim yanına
+            # eklenen takı açıklamalarını (KG, SK vb.) aynı TD içinde tutuyor.
+            # Hücredeki AtKosuBilgileri anchor'ının metnini al; tooltip/sup
+            # açıklamalarını at adına karıştırma.
+            name = ""
+            if 0 <= idx["name"] < len(raw_cells):
+                name_html = raw_cells[idx["name"]][1] or ""
+                anchor = re.search(
+                    r"<a\b[^>]*href\s*=\s*(['\"])[^'\"]*AtKosuBilgileri[^'\"]*\1[^>]*>([\s\S]*?)</a>",
+                    name_html, re.I,
+                )
+                if anchor:
+                    name = _html_text(anchor.group(2)).strip()
+            if not name:
+                name = re.sub(r"\s*Image.*$", "", val("name"), flags=re.I).strip()
             if not name:
                 continue
             horses.append({
@@ -1259,10 +1273,14 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
     Eski parser bu iki alanı karıştırıyor ve 16 kolonluk eski şemaya zorladığı
     için geçmiş verisini BİZİM SKOR'a kullanılabilir biçimde aktaramıyordu.
     """
+    # Günlük program HTML'sindeki gerçek göreli bağlantı:
+    # ../../Query/ConnectedPage/AtKosuBilgileri
+    # /TR/YarisSever/Info/Page/GunlukYarisProgrami sayfasına göre
+    # bunun çözülmüş yolu /TR/YarisSever/Query/ConnectedPage/... olur.
     urls = [
+        f"https://www.tjk.org/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={at_id}",
         f"https://www.tjk.org/TR/kurumsal/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={at_id}",
         f"https://www.tjk.org/TR/map/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={at_id}",
-        f"https://www.tjk.org/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={at_id}",
     ]
     last_error = None
 
