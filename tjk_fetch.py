@@ -951,8 +951,8 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
         "tarih": "date", "sehir": "city", "msf": "distance", "mesafe": "distance",
         "pist": "surface", "s": "place", "derece": "time", "siklet": "weight",
         "taki": "equipment", "jokey": "jockey", "st": "post", "gny": "odds",
-        "grup": "group", "knokko": "raceName", "kno-kadi": "raceName",
-        "kno-kadi": "raceName", "kcins": "raceType", "ant": "trainer",
+        "grup": "group", "knokadi": "raceName", "knokko": "raceName",
+        "kadi": "raceName", "kcins": "raceType", "ant": "trainer",
         "ant": "trainer", "sahip": "owner", "hp": "hp", "ikramiye": "prize",
         "s20": "l20",
     }
@@ -1045,36 +1045,113 @@ def get_horse_history(at_id: Any, timeout: int = 45) -> Dict[str, Any]:
         return {"ok": False, "history": [], "historyCount": 0, "error": str(exc)}
 
 
-def get_horse_workouts(horse: str, timeout: int = 45) -> Dict[str, Any]:
-    """TJK idman istatistikleri sayfasını doğrudan okuyup satırları döndürür."""
+def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict[str, Any]:
+    """TJK İdman İstatistikleri tablosunu gerçek kolon adlarıyla çözümler.
+
+    Önce TJK at kimliğiyle sorgular (QueryParameter_AtId); kimlik yoksa
+    at adıyla arar. TJK tablosunun 19 kolonlu güncel yapısını ortak galop
+    alanlarına dönüştürür.
+    """
     horse_name = normalize_text(horse)
-    if not horse_name:
-        return {"ok": False, "workouts": [], "error": "At adı yok"}
-    urls = [
-        f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?1=1&QueryParameter_ATADI={quote(horse_name)}",
-        f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?1=1&QueryParameter_AtAdi={quote(horse_name)}",
-    ]
+    if not horse_name and at_id in (None, ""):
+        return {"ok": False, "workouts": [], "error": "At adı/AtId yok"}
+
+    from urllib.parse import quote
+    urls = []
+    if at_id not in (None, ""):
+        urls.append(
+            f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_AtId={quote(str(at_id))}"
+        )
+    if horse_name:
+        urls.extend([
+            f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_ATADI={quote(horse_name)}",
+            f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_AtAdi={quote(horse_name)}",
+        ])
+
+    def norm_header(value: Any) -> str:
+        value = normalize_text(value).lower()
+        value = (value.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
+                      .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
+        return re.sub(r"[^a-z0-9]+", "", value)
+
+    aliases = {
+        "atadi": "horse", "irk": "breed", "cins": "sex", "cinsiyet": "sex", "yas": "age",
+        "1400m": "m1400", "1200m": "m1200", "1000m": "m1000", "800m": "m800",
+        "600m": "m600", "400m": "m400", "200m": "m200",
+        "durum": "status", "itarihi": "date", "ihip": "city", "ihipodrom": "city",
+        "pdur": "track_position", "pist": "surface", "itur": "type", "ituru": "type", "ituruu": "type",
+        "ijokeyi": "jockey", "detay": "detail",
+    }
     last_error = None
     for url in urls:
         try:
             response = _tjk_get(url, timeout=min(timeout, 30), headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Referer": f"{TJK_BASE}/",
+                "Referer": f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri",
             })
             response.raise_for_status()
             rows = _TJKTableParser().feed(response.text or "")
+            header_idx = None
+            header_map: Dict[int, str] = {}
+            for ri, cells in enumerate(rows):
+                headers = [norm_header(c[0]) for c in cells]
+                if "itarihi" in headers and ("400m" in headers or "600m" in headers):
+                    header_idx = ri
+                    header_map = {i: aliases[h] for i, h in enumerate(headers) if h in aliases}
+                    break
+
             workouts = []
-            for cells in rows:
+            for ri, cells in enumerate(rows):
+                if header_idx is not None and ri <= header_idx:
+                    continue
                 values = [_clean_value(c[0]) for c in cells]
-                if len(values) >= 2 and any(values):
-                    workouts.append({"values": values, "date": values[0], "raw": values})
+                if len(values) < 10:
+                    continue
+                # İdman tarihi TJK'da dd.mm.yyyy biçimindedir.
+                date_value = ""
+                if header_map and "date" in header_map.values():
+                    date_idx = next(i for i, key in header_map.items() if key == "date")
+                    if date_idx < len(values):
+                        date_value = values[date_idx]
+                else:
+                    # Güncel TJK tablosunun sabit sırası:
+                    # At, Irk, Cins, Yaş, 1400,1200,1000,800,600,400,200,
+                    # Durum, İ.Tarihi, İ.Hip., P.Dur, Pist, İ.Türü, İ.Jokeyi, Detay
+                    date_value = values[12] if len(values) > 12 else ""
+                if not re.search(r"\d{1,2}[./]\d{1,2}[./]20\d{2}", str(date_value)):
+                    continue
+
+                row: Dict[str, Any] = {"values": values, "raw": values, "date": date_value}
+                if header_map:
+                    for ci, key in header_map.items():
+                        if ci < len(values):
+                            row[key] = values[ci]
+                else:
+                    keys = ["horse", "breed", "sex", "age", "m1400", "m1200", "m1000", "m800",
+                            "m600", "m400", "m200", "status", "date", "city", "track_position",
+                            "surface", "type", "jockey", "detail"]
+                    row.update({key: values[i] for i, key in enumerate(keys) if i < len(values)})
+
+                # TJK bazen boş süre alanlarını boş string döndürür; sadece gerçek
+                # süre bulunan idmanları kabul et, 400m sprint tek başına da geçerlidir.
+                if any(str(row.get(k) or "").strip() for k in
+                        ("m1400", "m1200", "m1000", "m800", "m600", "m400", "m200")):
+                    workouts.append(row)
+
             if workouts:
+                # TJK tarih biçimini sıralanabilir hale getir; en yeni galop ilk sırada.
+                def workout_date_key(item):
+                    try:
+                        return datetime.strptime(str(item.get("date", ""))[:10], "%d.%m.%Y")
+                    except Exception:
+                        return datetime.min
+                workouts.sort(key=workout_date_key, reverse=True)
                 return {"ok": True, "workouts": workouts, "workoutCount": len(workouts),
-                        "workoutSource": "TJK IdmanIstatistikleri (doğrudan)"}
-            last_error = RuntimeError("TJK idman sayfası açıldı ancak galop satırı ayrıştırılamadı.")
+                        "workoutSource": "TJK IdmanIstatistikleri (AtId ile doğrudan)"}
+            last_error = RuntimeError("TJK idman sayfası açıldı ancak tarihli ve dereceli galop satırı ayrıştırılamadı.")
         except Exception as exc:
             last_error = exc
-            # 403/429 ortak cooldown başlattıysa alternatif URL'yi deneme.
             if _cooldown_remaining():
                 break
     return {"ok": False, "workouts": [], "error": str(last_error or "TJK galop verisi bulunamadı.")}
@@ -1088,7 +1165,7 @@ def get_horse_enrichment(
     """At geçmişi ve galoplarını doğrudan TJK'dan, seri ve ortak limit kontrolüyle alır."""
     # Aynı at için iki eşzamanlı TJK isteği üretme; 429 riskini azalt.
     history_data = get_horse_history(at_id, timeout=timeout)
-    workout_data = get_horse_workouts(horse, timeout=timeout)
+    workout_data = get_horse_workouts(horse, at_id=at_id, timeout=timeout)
     history = history_data.get("history", []) if isinstance(history_data, dict) else []
     workouts = workout_data.get("workouts", []) if isinstance(workout_data, dict) else []
     history = history if isinstance(history, list) else []
@@ -1103,6 +1180,7 @@ def get_horse_enrichment(
         "historyCount": len(history), "workoutCount": len(workouts),
         "earnings": history_data.get("earnings") or _earnings_from_history(history),
         "historySource": history_data.get("historySource", "TJK doğrudan"),
+        "workoutSource": workout_data.get("workoutSource", ""),
     }
     if at_id not in (None, ""):
         result["atId"] = str(at_id)
