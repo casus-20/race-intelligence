@@ -39,6 +39,57 @@ _DISCOVERY_TTL = 300
 _PROGRAM_TTL = 180
 _TJK_CACHE_DIR = os.path.join(os.getenv("TMPDIR", "/tmp"), "race_intelligence_tjk_cache")
 _TJK_DATA_TTL = 3 * 60 * 60
+_AT_DATA_CACHE_LOCK = threading.RLock()
+
+
+def _at_data_cache_file(kind: str, at_id: Any) -> str:
+    """Geçmiş ve galop için birbirinden bağımsız, AtId bazlı önbellek yolu."""
+    os.makedirs(_TJK_CACHE_DIR, exist_ok=True)
+    raw = f"{str(kind).strip().lower()}:{str(at_id).strip()}"
+    key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return os.path.join(_TJK_CACHE_DIR, f"at_{key}.json")
+
+
+def _load_at_data_cache(kind: str, at_id: Any):
+    """Yalnızca başarılı ve süresi dolmamış TJK verisini döndürür."""
+    if at_id in (None, ""):
+        return None
+    path = _at_data_cache_file(kind, at_id)
+    try:
+        with _AT_DATA_CACHE_LOCK:
+            with open(path, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            return None
+        saved_at = float(payload.get("_cached_at", 0) or 0)
+        if saved_at <= 0 or (_time.time() - saved_at) > _TJK_DATA_TTL:
+            return None
+        payload.pop("_cached_at", None)
+        return payload
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _save_at_data_cache(kind: str, at_id: Any, payload: Dict[str, Any]) -> None:
+    """Başarılı TJK yanıtını atomik biçimde kaydeder; hata/boş yanıtı saklamaz."""
+    if at_id in (None, "") or not isinstance(payload, dict) or not payload.get("ok"):
+        return
+    path = _at_data_cache_file(kind, at_id)
+    data = dict(payload)
+    data["_cached_at"] = _time.time()
+    tmp_path = path + f".{os.getpid()}.tmp"
+    try:
+        with _AT_DATA_CACHE_LOCK:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp_path, path)
+    except OSError:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
 
 
 def _cooldown_remaining() -> int:
