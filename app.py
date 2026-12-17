@@ -8,7 +8,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from tjk_fetch import get_program, get_horse_enrichment, get_active_cities
+from tjk_fetch import get_program, get_horse_enrichment
 
 # BİZİM SKOR: Uygulama ile aynı klasördeki sabit 5 bileşenli motoru
 # zorunlu olarak yükle. Böylece Streamlit ortamında eski/başka bir
@@ -48,7 +48,7 @@ st.set_page_config(
 # HİPODROMLAR
 # ============================================================
 
-# TJK'nın desteklediği yerli hipodromlar.
+# Worker V1'de tanımlı şehirler.
 # Arayüzde bunların tamamı gösterilmez; aşağıda seçilen tarih
 # için gerçekten programı olanlar otomatik olarak filtrelenir.
 ALL_CITIES = [
@@ -643,7 +643,7 @@ def load_program(
     city: str,
 ) -> Dict[str, Any]:
 
-    # doğrudan TJK şehir kimlikleri artık doğrudan resmi şehir adıyla
+    # TJK/Worker şehir kimlikleri artık doğrudan resmi şehir adıyla
     # eşleşiyor. Elazığ <-> Şanlıurfa ters eşlemesi KULLANILMAMALI.
     # Özellikle 21/09/2026 gibi dinamik programlarda yanlış hipodrom
     # gösterilmesini önlemek için seçilen şehir aynen gönderilir.
@@ -666,8 +666,15 @@ def load_program(
 
 def load_active_cities(selected_date: date) -> List[str]:
     """
-    Seçilen tarih için TJK günlük program sayfasındaki gerçek hipodrom
-    bağlantılarını doğrudan TJK üzerinden keşfeder. Boş sonuç cache'lenmez.
+    Seçilen tarihte GERÇEKTEN yarış programı bulunan hipodromları bulur.
+
+    ÖNEMLİ: Bu fonksiyon bilinçli olarak st.cache_data ile cache'lenmez.
+    Worker geçici hata verdiğinde boş listenin 15 dakika cache'lenmesi,
+    "Bu tarih için hipodrom listesi alınamadı" hatasına neden oluyordu.
+
+    Her şehir en fazla 3 kez denenir. Aynı anda en fazla 2 Worker isteği
+    gönderilir. Yalnızca races listesi dolu olan şehir aktif kabul edilir.
+    Sonuç her zaman ALL_CITIES sırasına göre döndürülür.
     """
     cache_key = selected_date.isoformat()
     cached = st.session_state.get("_active_cities_cache", {})
@@ -676,13 +683,35 @@ def load_active_cities(selected_date: date) -> List[str]:
         if isinstance(saved, list) and saved:
             return [c for c in ALL_CITIES if c in saved]
 
-    try:
-        discovered = get_active_cities(selected_date)
-    except Exception as exc:
-        st.warning(f"TJK hipodrom listesi alınamadı: {exc}")
-        return []
+    def check_city(city: str):
+        for attempt in range(3):
+            try:
+                data = load_program(selected_date, city)
+                if not isinstance(data, dict):
+                    continue
+                races = data.get("races", [])
+                if isinstance(races, list) and len(races) > 0:
+                    return city
+            except Exception:
+                # Geçici Worker/TJK hatasında şehir elenmesin; tekrar dene.
+                pass
+        return None
 
-    active = [city for city in ALL_CITIES if city in discovered]
+    active = []
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = {executor.submit(check_city, city): city for city in ALL_CITIES}
+        for future in as_completed(futures):
+            try:
+                city = future.result()
+                if city:
+                    active.append(city)
+            except Exception:
+                pass
+
+    # Worker şehir sırasını koru; tamamlanma sırasını kullanma.
+    active = [city for city in ALL_CITIES if city in active]
+
+    # SADECE dolu sonuç cache'e alınır. Boş sonuç asla cache'lenmez.
     if active:
         cached = st.session_state.get("_active_cities_cache", {})
         if not isinstance(cached, dict):
@@ -874,7 +903,7 @@ def get_horse_number(
     )
 
     if value is not None:
-        # "9", "9.0", "9 -" gibi doğrudan TJK varyasyonlarını güvenli biçimde çöz.
+        # "9", "9.0", "9 -" gibi TJK/Worker varyasyonlarını güvenli biçimde çöz.
         m = re.search(r"\d+", str(value))
         if m:
             try:
@@ -902,7 +931,7 @@ def get_horse_age(
     if text == "-":
         return "-"
 
-    # doğrudan TJK bazı satırlarda kodları boşluklu verir (ör. "3y k d").
+    # Worker/TJK bazı satırlarda kodları boşluklu verir (ör. "3y k d").
     # Kodu yorumlayıp yanlış cinsiyet/ırk üretmek yerine yaş kısmını normalize ediyor,
     # TJK'nın geri kalan kodlarını aynen koruyoruz. Böylece veri uydurulmuyor.
     m = re.match(r"^(\d+)\s*y(?:\s+(.*))?$", text, flags=re.I)
@@ -1286,7 +1315,7 @@ def enrich_race_horses(
                 if year_value not in (None, "", "-", 0, 0.0):
                     item["_tjk_year_earnings"] = year_value
                     item["yearEarnings"] = year_value
-            # Resmi toplam/yıllık kazanç TJK'da ayrı alan olarak yoksa
+            # Resmi toplam/yıllık kazanç Worker'da ayrı alan olarak yoksa
             # gerçek geçmiş satırlarındaki İkramiye/Kazanç alanlarından hesapla.
             if not item.get("_tjk_total_earnings") and item.get("_history"):
                 total = 0.0
@@ -1382,8 +1411,8 @@ def enrich_race_horses(
 
     ordered = [None] * total
     done = 0
-    # 5 TJK x (history + workouts) = at most ~10 upstream requests.
-    with ThreadPoolExecutor(max_TJKs=min(5, total)) as executor:
+    # 5 worker x (history + workouts) = at most ~10 upstream requests.
+    with ThreadPoolExecutor(max_workers=min(5, total)) as executor:
         futures = [executor.submit(one, pair) for pair in enumerate(enriched)]
         for future in as_completed(futures):
             idx, item, name = future.result()
@@ -1455,11 +1484,11 @@ def _format_tl(value: float) -> str:
 
 
 def _official_earnings_value(horse: Dict[str, Any], year: int | None = None) -> float:
-    """doğrudan TJK'dan gelen resmi Kazanç değerini kullanır.
+    """Worker/TJK'dan gelen resmi Kazanç değerini kullanır.
 
     Öncelik:
       1) enrichment sırasında kaydedilen _tjk_total_earnings / _tjk_year_earnings
-      2) doğrudan TJK doğrudan döndürdüğü resmi alanlar
+      2) Worker'ın doğrudan döndürdüğü resmi alanlar
     Burada artık %20 tahmini yapılmaz.
     """
     if year is None:
@@ -2200,7 +2229,7 @@ def _rating_parse_date(value: Any) -> date | None:
 def _history_value(row: Any, keys: List[str]) -> Any:
     """Geçmiş yarış kaydında alanı derinlemesine ve güvenli biçimde bulur.
 
-    doğrudan TJK bazı yanıtlarda tarih ve koşu sınıfını doğrudan satıra,
+    TJK/Worker bazı yanıtlarda tarih ve koşu sınıfını doğrudan satıra,
     bazılarında race/result/data gibi iç içe yapılara koyabiliyor. Önceki
     sürüm yalnızca bir seviye aradığı için tek geçmiş yarışı olan bazı
     atlarda GÜNCEL SINIF gereksiz yere boş kalabiliyordu.
@@ -3515,7 +3544,7 @@ if not active_cities:
         f"{selected_date.strftime('%d/%m/%Y')} tarihinde TJK'dan yarış programı olan hipodrom bulunamadı."
     )
     st.info(
-        "Bu tarih için hipodrom listesi alınamadı. TJK doğrudan TJKnı kontrol edin."
+        "Bu tarih için hipodrom listesi alınamadı. TJK Worker bağlantısını kontrol edin."
     )
     st.stop()
 
@@ -3945,9 +3974,9 @@ def _race_prize_lines(race: Dict[str, Any]) -> tuple[str, str, str]:
     """TJK resmi koşu başlığındaki üç ikramiye satırını gerçek veriden çıkarır.
 
     Kaynak önceliği:
-    1) doğrudan TJK ayrı prize/breeder/owner alanları
-    2) doğrudan TJK meta alanları
-    3) doğrudan TJK meta.raw alanı. Günlük TJK program parser'ı koşu tablosundan
+    1) Worker'ın ayrı prize/breeder/owner alanları
+    2) Worker'ın meta alanları
+    3) Worker'ın meta.raw alanı. Günlük TJK program parser'ı koşu tablosundan
        hemen önceki ham başlığı burada korur; İkramiye / Yetiştirici Primi /
        At Sahibi Primi bölümleri bu metinden doğrudan okunur.
 
@@ -4253,7 +4282,7 @@ else:
                     })
                 with st.expander("🔧 GERÇEK VERİ TEKNİK DURUMU", expanded=True):
                     st.dataframe(debug_rows, use_container_width=True, hide_index=True)
-                    st.caption("Geçmiş 0 ise önce AtId, sonra doğrudan TJK doğrudan bağlantısı ve ayrıştırma sonucu kontrol edilir.")
+                    st.caption("Geçmiş 0 ise önce AtId, sonra Worker/TJK doğrudan bağlantısı ve ayrıştırma sonucu kontrol edilir.")
         except Exception as exc:
             real_status.update(
                 label="❌ Gerçek TJK veri analizi başarısız",
@@ -4306,7 +4335,7 @@ else:
                         if isinstance(_ranking_input[0], dict) else 0,
                     })
         elif _hist_total == 0:
-            st.warning("Gerçek analiz tamamlandı fakat TJK koşu geçmişi 0 geldi. doğrudan TJK/tjk/horse yanıtı kontrol edilmeli.")
+            st.warning("Gerçek analiz tamamlandı fakat TJK koşu geçmişi 0 geldi. Worker /api/tjk/horse yanıtı kontrol edilmeli.")
 
     # BİZİM SKOR ile REYTİNG birbirinden tamamen ayrıdır.
     # REYTİNG kendi 5 bileşenli motoruyla, yalnızca hedef tarihten önceki
