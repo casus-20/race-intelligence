@@ -135,6 +135,23 @@ TJK_BASE = "https://www.tjk.org"
 DYNAMIC_CITY_IDS = {}
 DYNAMIC_VENUE_URLS = {}
 LAST_DISCOVERY_ERROR = {"message": ""}
+import time as _time
+_COOLDOWN = {"until": 0.0}          # TJK 429 verirse bu zamana kadar istek atılmaz
+_DISCOVERY_CACHE = {}               # {iso_tarih: (zaman, [hipodromlar])} tüm oturumlar için ortak
+_DISCOVERY_TTL = 600                # başarılı sonuç 10 dk saklanır
+
+def _cooldown_remaining() -> int:
+    return max(0, int(_COOLDOWN["until"] - _time.time()))
+
+def _start_cooldown(response=None, default=1800):
+    wait = default
+    try:
+        ra = (response.headers.get("Retry-After", "") if response is not None else "")
+        if str(ra).strip().isdigit():
+            wait = int(ra)
+    except Exception:
+        pass
+    _COOLDOWN["until"] = _time.time() + min(max(wait, 60), 3600)
 _TJK_LOG = logging.getLogger("race_intelligence.tjk")
 
 def _tjk_headers():
@@ -444,20 +461,31 @@ def _discover_tjk_venues(date_value, timeout=25):
         f"?QueryParameter_Tarih={quote(dmy)}{era}"
     )
 
-    import time
+    cached = _DISCOVERY_CACHE.get(iso)
+    if cached and _time.time() - cached[0] < _DISCOVERY_TTL:
+        return list(cached[1])
+
+    remaining = _cooldown_remaining()
+    if remaining:
+        raise RuntimeError(
+            f"TJK erişimi sınırlandı (429). TJK'ya yaklaşık {remaining // 60 + 1} dk "
+            "boyunca yeni istek gönderilmiyor."
+        )
+
     response = None
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             response = _get_http_session().get(
                 page_url, timeout=timeout, headers=_tjk_headers()
             )
         except requests.RequestException:
-            if attempt == 2:
+            if attempt == 1:
                 raise
-            time.sleep(1.5 * (attempt + 1))
+            _time.sleep(1.5)
             continue
-        if response.status_code in (403, 429, 500, 502, 503, 504) and attempt < 2:
-            time.sleep(1.5 * (attempt + 1))
+        # Yalnızca geçici sunucu hatalarında bir kez daha dene; 403/429'da ASLA.
+        if response.status_code in (500, 502, 503, 504) and attempt == 0:
+            _time.sleep(1.5)
             continue
         break
     _TJK_LOG.warning(
@@ -465,6 +493,8 @@ def _discover_tjk_venues(date_value, timeout=25):
         response.status_code, response.url, len(response.content),
         response.headers.get("content-type", "")
     )
+    if response.status_code in (403, 429):
+        _start_cooldown(response)
     if response.status_code == 429:
         retry_after = response.headers.get("Retry-After", "")
         raise RuntimeError(
@@ -502,6 +532,7 @@ def _discover_tjk_venues(date_value, timeout=25):
         )
     else:
         LAST_DISCOVERY_ERROR["message"] = ""
+        _DISCOVERY_CACHE[iso] = (_time.time(), list(found))
     return list(found)
 
 
@@ -517,6 +548,11 @@ def _fetch_tjk_daily(date_value, city, timeout=45):
         raise ValueError(f"Bilinmeyen TJK hipodromu: {city}")
 
     dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
+    _remaining = _cooldown_remaining()
+    if _remaining:
+        raise RuntimeError(
+            f"TJK erişimi sınırlandı (429); yaklaşık {_remaining // 60 + 1} dk sonra tekrar deneyin."
+        )
     params = {
         "QueryParameter_Tarih": dmy,
         "SehirAdi": city,
@@ -543,6 +579,10 @@ def _fetch_tjk_daily(date_value, city, timeout=45):
             _TJK_LOG.warning("[TJK_DAILY] city=%s city_id=%s status=%s final_url=%s bytes=%s content_type=%s",
                              city, cid, response.status_code, response.url, len(response.content),
                              response.headers.get("content-type", ""))
+            if response.status_code in (403, 429):
+                _start_cooldown(response)
+                last_error = f"TJK HTTP {response.status_code}: erişim sınırlandı"
+                break
             if response.status_code >= 400:
                 last_error = f"TJK HTTP {response.status_code}: {response.url}"
                 continue
