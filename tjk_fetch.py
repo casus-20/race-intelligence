@@ -254,14 +254,37 @@ def _clean_form_value(value: Any) -> str:
 
 
 def _json_rows(payload: Any) -> List[Any]:
+    """TJK günlük index yanıtındaki hipodrom kayıtlarını toleranslı çıkarır."""
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
-        for key in ("data", "hipodromlar", "hippodromes", "venues", "program", "kosular", "RACE"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                return value
+        wanted = {"data", "hipodromlar", "hippodromes", "venues", "program", "kosular", "race"}
+        for key, value in payload.items():
+            if _key_norm(key) in wanted:
+                if isinstance(value, list):
+                    return value
+                if isinstance(value, dict):
+                    vals = list(value.values())
+                    if vals and all(isinstance(x, dict) for x in vals):
+                        return vals
     return []
+
+
+def _venue_city_from_record(item: Dict[str, Any]) -> str:
+    """AD şehir/hipodrom adıdır; YER bazı kayıtlarda pist konumudur."""
+    for field in ("AD", "SEHIR", "SEHIRADI", "HIPODROM", "HIPODROMADI", "YER", "IL", "CITY", "NAME"):
+        value = _first_anycase(item, field, default="")
+        city = _canonical_city_name(value)
+        if city in CITY_IDS:
+            return city
+    for field in ("AD", "YER", "NAME", "HIPODROMADI"):
+        value = normalize_text(_first_anycase(item, field, default=""))
+        if value:
+            folded = _key_norm(value)
+            for known in CITY_IDS:
+                if _key_norm(known) in folded:
+                    return known
+    return ""
 
 
 def _race_records(payload: Any) -> List[Dict[str, Any]]:
@@ -304,23 +327,29 @@ def _discover_tjk_venues(date_value: Any, timeout: int = 25) -> List[str]:
         "Referer": "https://ebayi.tjk.org/",
     })
     response.raise_for_status()
-    payload = response.json()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        preview = normalize_text(response.text[:240])
+        raise RuntimeError(f"TJK günlük liste JSON değil (HTTP {response.status_code}). Yanıt: {preview}") from exc
 
+    rows = _json_rows(payload)
     venues: List[str] = []
     venue_keys: Dict[str, str] = {}
-    for item in _json_rows(payload):
+    for item in rows:
         if not isinstance(item, dict):
             continue
-        raw_city = _first(item, "YER", "yer", "AD", "ad", "KEY", "key")
-        city = _canonical_city_name(raw_city)
-        key = normalize_text(_first(item, "KEY", "key"))
-        if city in CITY_IDS and key:
+        city = _venue_city_from_record(item)
+        key = normalize_text(_first_anycase(item, "KEY", "VENUEKEY", "HIPODROMKEY", default=""))
+        if city and key:
             if city not in venues:
                 venues.append(city)
             venue_keys[city] = key
 
     if not venues:
-        raise RuntimeError(f"TJK {iso} tarihli yarislar.json içinde hipodrom kaydı bulunamadı.")
+        sample = rows[0] if rows and isinstance(rows[0], dict) else payload
+        fields = ", ".join(str(k) for k in sample.keys()) if isinstance(sample, dict) else type(payload).__name__
+        raise RuntimeError(f"TJK {iso} günlük listesi geldi (HTTP {response.status_code}) fakat hipodrom adı/KEY eşleştirilemedi. Alanlar: {fields or 'boş'}")
 
     with _CACHE_LOCK:
         _DISCOVERY_CACHE[iso] = (_time.time(), venues)
@@ -769,11 +798,12 @@ def get_city_id(city: str) -> int:
 
 
 def get_active_cities(date_value: Any) -> List[str]:
-    """Yalnızca seçilen tarihin TJK JSON listesinde bulunan hipodromları döndürür."""
-    try:
-        return _discover_tjk_venues(date_value)
-    except Exception:
-        return []
+    """Yalnızca seçilen tarihin TJK JSON listesinde bulunan hipodromları döndürür.
+
+    Bağlantı/JSON/şema hataları çağırana aktarılır; arayüz gerçek hatayı gösterebilir.
+    Boş liste yalnızca TJK'nın gerçekten boş liste döndürmesidir.
+    """
+    return _discover_tjk_venues(date_value)
 
 
 def tjk_health() -> Dict[str, Any]:
