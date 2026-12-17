@@ -8,8 +8,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from tjk_fetch import get_program, get_horse_enrichment, get_active_cities
-import tjk_fetch as _tjk_mod
+from tjk_fetch import get_program, get_horse_enrichment, get_active_cities as get_tjk_active_cities
 
 # BİZİM SKOR: Uygulama ile aynı klasördeki sabit 5 bileşenli motoru
 # zorunlu olarak yükle. Böylece Streamlit ortamında eski/başka bir
@@ -49,7 +48,7 @@ st.set_page_config(
 # HİPODROMLAR
 # ============================================================
 
-# TJK resmi hipodrom listesi.
+# TJK desteklenen hipodromlar.
 # Arayüzde bunların tamamı gösterilmez; aşağıda seçilen tarih
 # için gerçekten programı olanlar otomatik olarak filtrelenir.
 ALL_CITIES = [
@@ -644,7 +643,7 @@ def load_program(
     city: str,
 ) -> Dict[str, Any]:
 
-    # TJK şehir kimlikleri artık doğrudan resmi şehir adıyla
+    # TJK şehirleri artık doğrudan resmi şehir adıyla
     # eşleşiyor. Elazığ <-> Şanlıurfa ters eşlemesi KULLANILMAMALI.
     # Özellikle 21/09/2026 gibi dinamik programlarda yanlış hipodrom
     # gösterilmesini önlemek için seçilen şehir aynen gönderilir.
@@ -666,25 +665,27 @@ def load_program(
 # ============================================================
 
 def load_active_cities(selected_date: date) -> List[str]:
-    """Seçilen tarihte programı bulunan hipodromları doğrudan TJK Data sekmesinden bulur."""
-    cache_key = selected_date.isoformat()
-    cached = st.session_state.get("_active_cities_cache", {})
-    if isinstance(cached, dict):
-        saved = cached.get(cache_key)
-        if isinstance(saved, list) and saved:
-            return [c for c in ALL_CITIES if c in saved]
+    """Seçilen tarihin TJK günlük JSON listesinden aktif hipodromları alır.
 
-    # Önce TJK'nın aynı tarih için sunduğu şehir sekmelerini oku.
-    # Eski yöntemden kalan tüm şehirleri 3'er kez sorgulama kaldırıldı.
-    active = get_active_cities(selected_date)
-    active = [city for city in ALL_CITIES if city in set(active or [])]
+    Her hipodrom için ayrı ayrı program isteği göndermez. TJK'nın
+    yarislar.json dosyası tek sefer okunur; yalnızca o tarihte programı
+    bulunan şehirler arayüze aktarılır. İstek aralığı, cache ve 429
+    bekleme kontrolü tjk_fetch içindeki ortak doğrudan-TJK katmanındadır.
+    """
+    try:
+        active = get_tjk_active_cities(selected_date)
+    except Exception as exc:
+        st.session_state["_active_cities_error"] = str(exc)
+        return []
 
-    if active:
-        cache = st.session_state.get("_active_cities_cache", {})
-        if not isinstance(cache, dict):
-            cache = {}
-        cache[cache_key] = active
-        st.session_state["_active_cities_cache"] = cache
+    if not isinstance(active, list):
+        active = []
+    active = [str(city).strip() for city in active if str(city).strip()]
+    active = [city for city in ALL_CITIES if city in active]
+    st.session_state["_active_cities_error"] = "" if active else (
+        "TJK günlük yarış listesinde bu tarih için hipodrom bulunamadı "
+        "veya TJK bağlantısı geçici olarak yanıt vermedi."
+    )
     return active
 
 
@@ -1251,13 +1252,6 @@ def enrich_race_horses(
         item["_enrichment_error"] = str(data.get("error") or retry_note or "-") if isinstance(data, dict) else (retry_note or "-")
         if isinstance(data, dict) and data.get("historySource"):
             item["_history_source"] = data.get("historySource")
-        if isinstance(data, dict):
-            # TJK sorgu denemelerini sakla; boş veri halinde
-            # hangi endpointin/ayrıştırıcının başarısız olduğu görülebilsin.
-            item["_history_attempts"] = data.get("historyAttempts", [])
-            item["_workout_attempts"] = data.get("workoutAttempts", [])
-            item["_history_status"] = data.get("historyStatus")
-            item["_workout_status"] = data.get("workoutStatus")
 
         if isinstance(data, dict):
             for key in (
@@ -1288,7 +1282,7 @@ def enrich_race_horses(
                 if year_value not in (None, "", "-", 0, 0.0):
                     item["_tjk_year_earnings"] = year_value
                     item["yearEarnings"] = year_value
-            # Resmi toplam/yıllık kazanç ayrı alan olarak yoksa
+            # Resmi toplam/yıllık kazanç TJK yanıtında ayrı alan olarak yoksa
             # gerçek geçmiş satırlarındaki İkramiye/Kazanç alanlarından hesapla.
             if not item.get("_tjk_total_earnings") and item.get("_history"):
                 total = 0.0
@@ -1384,8 +1378,8 @@ def enrich_race_horses(
 
     ordered = [None] * total
     done = 0
-    # Atlar arasında sınırlı paralellik; TJK HTTP katmanı istekleri tek tek sıraya alır.
-    with ThreadPoolExecutor(max_workers=min(2, total)) as executor:
+    # En fazla 5 at görevi sıraya alınır; tjk_fetch HTTP katmanı istekleri seri yürütür.
+    with ThreadPoolExecutor(max_workers=min(5, total)) as executor:
         futures = [executor.submit(one, pair) for pair in enumerate(enriched)]
         for future in as_completed(futures):
             idx, item, name = future.result()
@@ -1457,11 +1451,11 @@ def _format_tl(value: float) -> str:
 
 
 def _official_earnings_value(horse: Dict[str, Any], year: int | None = None) -> float:
-    """TJK'dan gelen resmi Kazanç değerini kullanır.
+    """TJK yanıtından gelen resmi Kazanç değerini kullanır.
 
     Öncelik:
       1) enrichment sırasında kaydedilen _tjk_total_earnings / _tjk_year_earnings
-      2) TJK yanıtındaki resmi alanlar
+      2) TJK'nın doğrudan döndürdüğü resmi alanlar
     Burada artık %20 tahmini yapılmaz.
     """
     if year is None:
@@ -3517,18 +3511,9 @@ if not active_cities:
         f"{selected_date.strftime('%d/%m/%Y')} tarihinde TJK'dan yarış programı olan hipodrom bulunamadı."
     )
     st.info(
-        "TJK doğrudan bağlantısından bu tarih için hipodrom listesi alınamadı. Tarihi ve TJK bağlantı durumunu kontrol edin."
+        "Bu tarih için TJK doğrudan bağlantısından hipodrom listesi alınamadı. "
+        + str(st.session_state.get("_active_cities_error") or "TJK yanıtı boş.")
     )
-    _why = _tjk_mod.LAST_DISCOVERY_ERROR.get("message")
-    if _why:
-        st.error(f"Teknik neden: {_why}")
-    _wait = _tjk_mod._cooldown_remaining()
-    if _wait:
-        st.warning(
-            f"TJK bu sunucunun IP adresini geçici olarak sınırladı (HTTP 429). "
-            f"Yaklaşık {_wait // 60 + 1} dakika sonra sayfayı yenileyin. "
-            "Bu sürede TJK'ya yeni istek gönderilmez, böylece engel uzamaz."
-        )
     st.stop()
 
 if st.session_state.loaded_city in active_cities:
@@ -3957,9 +3942,9 @@ def _race_prize_lines(race: Dict[str, Any]) -> tuple[str, str, str]:
     """TJK resmi koşu başlığındaki üç ikramiye satırını gerçek veriden çıkarır.
 
     Kaynak önceliği:
-    1) TJK'nın ayrı prize/breeder/owner alanları
-    2) TJK meta alanları
-    3) TJK meta.raw alanı. Günlük TJK program parser'ı koşu tablosundan
+    1) TJK yanıtındaki ayrı prize/breeder/owner alanları
+    2) TJK yanıtındaki meta alanları
+    3) TJK yanıtındaki meta.raw alanı. Günlük TJK program parser'ı koşu tablosundan
        hemen önceki ham başlığı burada korur; İkramiye / Yetiştirici Primi /
        At Sahibi Primi bölümleri bu metinden doğrudan okunur.
 
@@ -4261,15 +4246,11 @@ else:
                         "AtId": _h.get("_at_id") or _h.get("atId") or "-",
                         "Geçmiş": len(_h.get("_history", []) or []),
                         "Galop": len(_h.get("_workouts", []) or []),
-                        "Geçmiş HTTP": _h.get("_history_status") or "-",
-                        "Galop HTTP": _h.get("_workout_status") or "-",
-                        "Geçmiş deneme": len(_h.get("_history_attempts", []) or []),
-                        "Galop deneme": len(_h.get("_workout_attempts", []) or []),
-                        "Hata": str(_h.get("_enrichment_error") or "-")[:300],
+                        "Hata": str(_h.get("_enrichment_error") or "-")[:180],
                     })
                 with st.expander("🔧 GERÇEK VERİ TEKNİK DURUMU", expanded=True):
                     st.dataframe(debug_rows, use_container_width=True, hide_index=True)
-                    st.caption("Geçmiş 0 ise önce AtId, ardından doğrudan TJK bağlantısı ve ayrıştırma sonucu kontrol edilir.")
+                    st.caption("Geçmiş 0 ise önce AtId, ardından doğrudan TJK geçmiş sayfası ve ayrıştırma sonucu kontrol edilir.")
         except Exception as exc:
             real_status.update(
                 label="❌ Gerçek TJK veri analizi başarısız",
@@ -4322,7 +4303,7 @@ else:
                         if isinstance(_ranking_input[0], dict) else 0,
                     })
         elif _hist_total == 0:
-            st.warning("Gerçek analiz tamamlandı fakat TJK koşu geçmişi alınamadı. At ID ve TJK AtKosuBilgileri yanıtı kontrol edilmeli.")
+            st.warning("Gerçek analiz tamamlandı fakat doğrudan TJK bağlantısından koşu geçmişi alınamadı. AtId ve TJK yanıtı kontrol edilmeli.")
 
     # BİZİM SKOR ile REYTİNG birbirinden tamamen ayrıdır.
     # REYTİNG kendi 5 bileşenli motoruyla, yalnızca hedef tarihten önceki
