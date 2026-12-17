@@ -1252,6 +1252,8 @@ def enrich_race_horses(
         item["_enrichment_error"] = str(data.get("error") or retry_note or "-") if isinstance(data, dict) else (retry_note or "-")
         if isinstance(data, dict) and data.get("historySource"):
             item["_history_source"] = data.get("historySource")
+        if isinstance(data, dict) and data.get("workoutSource"):
+            item["_workout_source"] = data.get("workoutSource")
 
         if isinstance(data, dict):
             for key in (
@@ -1538,7 +1540,7 @@ def latest_workout(horse: Dict[str, Any]) -> Dict[str, Any] | None:
             for k in (
                 "m400", "m600", "m800", "m1000", "m1200",
                 "400", "600", "800", "1000", "1200",
-                "time", "derece",
+                "time", "derece", "m1400", "m200",
             )
         ):
             return w
@@ -4246,7 +4248,9 @@ else:
                         "AtId": _h.get("_at_id") or _h.get("atId") or "-",
                         "Geçmiş": len(_h.get("_history", []) or []),
                         "Galop": len(_h.get("_workouts", []) or []),
-                        "Hata": str(_h.get("_enrichment_error") or "-")[:180],
+                        "Geçmiş kaynağı": str(_h.get("_history_source") or "-"),
+                        "Galop kaynağı": str(_h.get("_workout_source") or "-"),
+                        "Hata": str(_h.get("_enrichment_error") or "-")[:240],
                     })
                 with st.expander("🔧 GERÇEK VERİ TEKNİK DURUMU", expanded=True):
                     st.dataframe(debug_rows, use_container_width=True, hide_index=True)
