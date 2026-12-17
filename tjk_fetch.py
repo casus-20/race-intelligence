@@ -20,106 +20,78 @@ from datetime import timezone
 TJK_JSON_BASE = "https://ebayi.tjk.org/s/d/"
 TJK_BASE = "https://www.tjk.org"
 
-# TJK'ya tek oturum ve seri istek: 429 halinde tüm istekler ortak beklemeye alınır.
+# Tüm TJK kaynakları (program, geçmiş, galop) aynı requests.Session ile çağrılır.
+# Program JSON'u ebayi.tjk.org, geçmiş/galop HTML sayfaları www.tjk.org üzerindedir.
 _HTTP_SESSION = requests.Session()
 _HTTP_SESSION.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,text/plain,*/*;q=0.8",
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Accept-Encoding": "gzip, deflate",
     "Connection": "keep-alive",
     "Upgrade-Insecure-Requests": "1",
 })
 _HTTP_LOCK = threading.RLock()
-_LAST_HTTP_AT = 0.0
-_MIN_REQUEST_GAP = 8.0  # TJK 429 koruması: aynı IP'den istekleri seyrekleştir
-_COOLDOWN_UNTIL = 0.0
-_429_STREAK = 0
+_WARMED_HOSTS = set()
 _DISCOVERY_CACHE: Dict[str, Any] = {}
 _PROGRAM_CACHE: Dict[Any, Any] = {}
 _CACHE_LOCK = threading.RLock()
 _DISCOVERY_TTL = 300
 _PROGRAM_TTL = 180
-# Başarılı at verileri ve 429 bekleme bilgisi Streamlit rerun'larında korunur.
 _TJK_CACHE_DIR = os.path.join(os.getenv("TMPDIR", "/tmp"), "race_intelligence_tjk_cache")
 _TJK_DATA_TTL = 3 * 60 * 60
 
 
-def _cooldown_file() -> str:
-    return os.path.join(_TJK_CACHE_DIR, "cooldown.json")
-
-
-def _read_json_file(path: str):
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return None
-
-
-def _write_json_file(path: str, payload: Any) -> None:
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, path)
-    except Exception:
-        pass
-
-
-def _data_cache_path(kind: str, at_id: Any) -> str:
-    key = hashlib.sha256(f"{kind}:{str(at_id)}".encode("utf-8")).hexdigest()
-    return os.path.join(_TJK_CACHE_DIR, f"{key}.json")
-
-
-def _load_at_data_cache(kind: str, at_id: Any):
-    obj = _read_json_file(_data_cache_path(kind, at_id))
-    if not isinstance(obj, dict) or _time.time() - float(obj.get("saved_at", 0)) > _TJK_DATA_TTL:
-        return None
-    return obj.get("data")
-
-
-def _save_at_data_cache(kind: str, at_id: Any, data: Any) -> None:
-    _write_json_file(_data_cache_path(kind, at_id), {"saved_at": _time.time(), "data": data})
-
-
 def _cooldown_remaining() -> int:
-    """Yerel bekleme uygulanmaz; her çağrıda TJK'ya doğrudan istek gönderilir."""
+    # Yerel bekleme yok; TJK'nın açık uç noktalarına her çağrıda doğrudan gidilir.
     return 0
 
 
 def _start_cooldown(response=None, default=0):
-    """Geriye dönük uyumluluk: yerel cooldown kaydı oluşturulmaz."""
+    # Geriye dönük uyumluluk: yerel cooldown kaydı oluşturulmaz.
     return None
 
 
 def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
-    """TJK'ya aynı tarayıcı oturumu ve kalıcı çerezlerle doğrudan GET gönderir."""
-    session = _get_http_session()
-    request_headers = {
-        "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0"),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Referer": "https://www.tjk.org/",
-        "Cache-Control": "no-cache",
-        "Pragma": "no-cache",
-    }
-    if headers:
-        request_headers.update(headers)
-    # requests.Session otomatik olarak önceki TJK Set-Cookie değerlerini taşır.
-    with _HTTP_LOCK:
-        response = session.get(url, timeout=timeout, headers=request_headers, **kwargs)
+    """Program/geçmiş/galop isteklerini tek çerezli oturumla doğrudan TJK'ya yollar."""
+    from urllib.parse import urlparse
+    host = urlparse(url).netloc.lower()
+    request_headers = dict(headers or {})
+    # www.tjk.org HTML sayfaları için tarayıcıdaki gibi önce ana sayfa oturumu al.
+    # Bu bir bekleme/retry değildir; yalnızca çerez/oturum kurulumu için tek GET'tir.
+    if host == "www.tjk.org" and host not in _WARMED_HOSTS:
+        with _HTTP_LOCK:
+            if host not in _WARMED_HOSTS:
+                try:
+                    _HTTP_SESSION.get(
+                        "https://www.tjk.org/", timeout=min(timeout, 15),
+                        headers={
+                            "User-Agent": _HTTP_SESSION.headers.get("User-Agent", ""),
+                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+                        },
+                    )
+                except requests.RequestException:
+                    pass
+                _WARMED_HOSTS.add(host)
+    request_headers.setdefault("User-Agent", _HTTP_SESSION.headers.get("User-Agent", ""))
+    request_headers.setdefault("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7")
+    if host == "www.tjk.org":
+        request_headers.setdefault("Referer", "https://www.tjk.org/")
+    response = _HTTP_SESSION.get(url, timeout=timeout, headers=request_headers, **kwargs)
     if response.status_code == 429:
-        retry_after = response.headers.get("Retry-After", "belirtilmedi")
-        server_hint = re.sub(r"\s+", " ", (response.text or "")[:180]).strip()
-        raise RuntimeError(
-            f"TJK HTTP 429: sunucu isteği reddetti (Retry-After={retry_after}; yanıt={server_hint or 'boş'})."
-        )
+        retry_after = response.headers.get("Retry-After", "")
+        detail = f" TJK Retry-After: {retry_after}." if retry_after else ""
+        preview = normalize_text(response.text[:180]) if response.text else ""
+        raise RuntimeError(f"TJK HTTP 429 döndürdü; istek TJK sunucusunda reddedildi.{detail} {preview}")
     if response.status_code == 403:
-        raise RuntimeError("TJK HTTP 403: sunucu erişimi reddetti.")
+        raise RuntimeError("TJK HTTP 403 döndürdü; erişim TJK sunucusunda reddedildi.")
     response.raise_for_status()
     return response
+
+
+def _get_http_session() -> requests.Session:
+    # Tek oturum: program, geçmiş ve galop aynı çerez havuzunu kullanır.
+    return _HTTP_SESSION
 
 
 # =========================================================
@@ -143,16 +115,6 @@ CITY_IDS = {
 # =========================================================
 # YARDIMCI FONKSİYONLAR
 # =========================================================
-
-# =========================================================
-# HTTP OTURUMU - TEK KAYNAK
-# =========================================================
-# TJK geçmiş, galop ve program çağrıları aynı Session/cookie havuzunu kullanır.
-# Ayrı Session tanımları önceki sürümde çerezlerin istekler arasında
-# taşınmamasına neden olabiliyordu.
-def _get_http_session() -> requests.Session:
-    return _HTTP_SESSION
-
 
 def normalize_text(value: Any) -> str:
     if value is None:
@@ -1072,9 +1034,8 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
     için geçmiş verisini BİZİM SKOR'a kullanılabilir biçimde aktaramıyordu.
     """
     # TJK'nın herkese açık at geçmişi sayfası; VHS/X-Auth gerektirmez.
-    from urllib.parse import quote
     urls = [
-        f"{TJK_BASE}/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={quote(str(at_id))}&QueryParameter_Yil=-1"
+        f"https://www.tjk.org/TR/yarissever/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_Yil=-1&QueryParameter_AtId={at_id}"
     ]
     last_error = None
 
