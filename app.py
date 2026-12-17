@@ -6,7 +6,6 @@ import math
 import html as _html
 from datetime import date, datetime
 from typing import Any, Dict, List
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from tjk_fetch import get_program, get_horse_enrichment, get_active_cities
 
@@ -1178,7 +1177,12 @@ def load_horse_enrichment(
     target_surface: str = "",
     target_class: str = "",
 ) -> Dict[str, Any]:
-    """TJK zenginleştirmesi: başarısız/boş yanıtları cache'leme."""
+    """TJK zenginleştirmesi: başarılı tam sonuçları 180 dakika yeniden kullan."""
+    cache = st.session_state.setdefault("_tjk_enrichment_success", {})
+    cache_key = (str(at_id), str(horse_name), str(target_date), str(target_city), str(target_distance), str(target_surface), str(target_class))
+    cached = cache.get(cache_key)
+    if cached and (datetime.now().timestamp() - cached.get("_cached_at", 0)) < 10800:
+        return {k: v for k, v in cached.items() if k != "_cached_at"}
     try:
         data = get_horse_enrichment(
             at_id, horse_name,
@@ -1191,10 +1195,8 @@ def load_horse_enrichment(
         # Hata veya boş geçmiş döndüyse sonraki rerun'da yeniden TJK'ya sor.
         # Başarılı yanıtlar Streamlit session_state içinde tutulur; başka koşuya
         # ait bağlamın yanlışlıkla kullanılmasını engellemek için bağlam anahtarlı.
-        if isinstance(data, dict) and data.get("history"):
-            cache = st.session_state.setdefault("_tjk_enrichment_success", {})
-            cache_key = (str(at_id), str(horse_name), str(target_date), str(target_city), str(target_distance), str(target_surface), str(target_class))
-            cache[cache_key] = data
+        if isinstance(data, dict) and data.get("history") and data.get("workouts"):
+            cache[cache_key] = {**data, "_cached_at": datetime.now().timestamp()}
         return data if isinstance(data, dict) else {"ok": False, "history": [], "workouts": [], "error": "TJK yanıt biçimi geçersiz."}
     except Exception as exc:
         return {"ok": False, "history": [], "workouts": [], "error": str(exc)}
@@ -1389,15 +1391,28 @@ def enrich_race_horses(
 
     ordered = [None] * total
     done = 0
-    # En fazla 5 at görevi sıraya alınır; tjk_fetch HTTP katmanı istekleri seri yürütür.
-    with ThreadPoolExecutor(max_workers=min(5, total)) as executor:
-        futures = [executor.submit(one, pair) for pair in enumerate(enriched)]
-        for future in as_completed(futures):
-            idx, item, name = future.result()
-            ordered[idx] = item
-            done += 1
-            if progress_callback:
-                progress_callback(done, total, name)
+    # Geçmiş + galop sayfaları ayrı TJK istekleridir. Paralel görevler aynı IP'yi
+    # kısa sürede istek yağmuruna tutup 429'a neden oluyordu. Atları tek tek işle.
+    # Bir kez 429 görülürse kalan atları sorgulama; cooldown'u uzatmak yerine
+    # kalanları sonraki çalıştırmaya bırak.
+    blocked = False
+    for pair in enumerate(enriched):
+        if blocked:
+            idx, original = pair
+            item = dict(original)
+            name = get_horse_name(item)
+            item["_history"] = []
+            item["_workouts"] = []
+            item["_enrichment_error"] = "TJK 429 sınırı nedeniyle bu at sonraki sorguya bırakıldı."
+            item["_history_retry_note"] = item["_enrichment_error"]
+        else:
+            idx, item, name = one(pair)
+            if "429" in str(item.get("_enrichment_error", "")):
+                blocked = True
+        ordered[idx] = item
+        done += 1
+        if progress_callback:
+            progress_callback(done, total, name)
 
     return ordered
 
