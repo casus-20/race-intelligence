@@ -373,11 +373,13 @@ def _discover_tjk_venues(date_value, timeout=25):
     dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
     # TJK'nın şehir sekmeleri artık Info/Data endpoint'inde sunuluyor.
     # Info/Page ana görünüm; şehir linklerinin kaynağı değildir.
-    main_url = f"{TJK_BASE}/TR/YarisSever/Info/Data/GunlukYarisProgrami"
     era = "&Era=today" if iso == datetime.now().strftime("%Y-%m-%d") else ""
-    # TJK'nın gerçek hipodrom sekmeleri bu Data endpoint'inde listelenir.
-    # Aynı URL'yi iki kez çağırmak 429 sınırını gereksiz yere tetikleyebilir.
-    urls = [main_url + "?QueryParameter_Tarih=" + quote(dmy) + era]
+    # TJK arayüzünün dağıtımına göre aynı Data sayfası iki route altında sunulabiliyor.
+    # İlk çalışan kaynağı kullan; gereksiz tekrar istekleri gönderme.
+    urls = [
+        f"{TJK_BASE}/TR/Kurumsal/Info/Data/GunlukYarisProgrami?QueryParameter_Tarih={quote(dmy)}{era}",
+        f"{TJK_BASE}/TR/YarisSever/Info/Data/GunlukYarisProgrami?QueryParameter_Tarih={quote(dmy)}{era}",
+    ]
     found = {}
     errors = []
 
@@ -446,6 +448,18 @@ def _discover_tjk_venues(date_value, timeout=25):
     DYNAMIC_CITY_IDS.update({name: item["id"] for name, item in found.items()})
     DYNAMIC_VENUE_URLS.clear()
     DYNAMIC_VENUE_URLS.update({name: item["url"] for name, item in found.items()})
+
+    # Şehir sekmesi sayfası yanıt vermiyorsa, sabit TJK şehir ID'leriyle
+    # programı olan hipodromları doğrudan doğrula. Her şehir yalnızca bir kez denenir.
+    if not found:
+        for city in CITY_IDS:
+            try:
+                payload = _fetch_tjk_daily(target, city, timeout=min(timeout, 12))
+                if payload.get("races"):
+                    found[_canonical_city_name(city)] = {"id": CITY_IDS[city], "url": payload.get("sourceUrl", "")}
+            except Exception as exc:
+                _TJK_LOG.info("[TJK_DISCOVERY_FALLBACK] city=%s skipped: %s", city, exc)
+
     return list(found)
 
 
