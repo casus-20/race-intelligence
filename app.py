@@ -8,7 +8,8 @@ from datetime import date, datetime
 from typing import Any, Dict, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from tjk_fetch import get_program, get_horse_enrichment
+from tjk_fetch import get_program, get_horse_enrichment, get_active_cities
+import tjk_fetch as _tjk_mod
 
 # BİZİM SKOR: Uygulama ile aynı klasördeki sabit 5 bileşenli motoru
 # zorunlu olarak yükle. Böylece Streamlit ortamında eski/başka bir
@@ -665,17 +666,7 @@ def load_program(
 # ============================================================
 
 def load_active_cities(selected_date: date) -> List[str]:
-    """
-    Seçilen tarihte GERÇEKTEN yarış programı bulunan hipodromları bulur.
-
-    ÖNEMLİ: Bu fonksiyon bilinçli olarak st.cache_data ile cache'lenmez.
-    Worker geçici hata verdiğinde boş listenin 15 dakika cache'lenmesi,
-    "Bu tarih için hipodrom listesi alınamadı" hatasına neden oluyordu.
-
-    Her şehir en fazla 3 kez denenir. Aynı anda en fazla 2 Worker isteği
-    gönderilir. Yalnızca races listesi dolu olan şehir aktif kabul edilir.
-    Sonuç her zaman ALL_CITIES sırasına göre döndürülür.
-    """
+    """Seçilen tarihte programı bulunan hipodromları doğrudan TJK Data sekmesinden bulur."""
     cache_key = selected_date.isoformat()
     cached = st.session_state.get("_active_cities_cache", {})
     if isinstance(cached, dict):
@@ -683,42 +674,17 @@ def load_active_cities(selected_date: date) -> List[str]:
         if isinstance(saved, list) and saved:
             return [c for c in ALL_CITIES if c in saved]
 
-    def check_city(city: str):
-        for attempt in range(3):
-            try:
-                data = load_program(selected_date, city)
-                if not isinstance(data, dict):
-                    continue
-                races = data.get("races", [])
-                if isinstance(races, list) and len(races) > 0:
-                    return city
-            except Exception:
-                # Geçici Worker/TJK hatasında şehir elenmesin; tekrar dene.
-                pass
-        return None
+    # Önce TJK'nın aynı tarih için sunduğu şehir sekmelerini oku.
+    # Eski Worker döneminden kalan tüm şehirleri 3'er kez sorgulama kaldırıldı.
+    active = get_active_cities(selected_date)
+    active = [city for city in ALL_CITIES if city in set(active or [])]
 
-    active = []
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = {executor.submit(check_city, city): city for city in ALL_CITIES}
-        for future in as_completed(futures):
-            try:
-                city = future.result()
-                if city:
-                    active.append(city)
-            except Exception:
-                pass
-
-    # Worker şehir sırasını koru; tamamlanma sırasını kullanma.
-    active = [city for city in ALL_CITIES if city in active]
-
-    # SADECE dolu sonuç cache'e alınır. Boş sonuç asla cache'lenmez.
     if active:
-        cached = st.session_state.get("_active_cities_cache", {})
-        if not isinstance(cached, dict):
-            cached = {}
-        cached[cache_key] = active
-        st.session_state["_active_cities_cache"] = cached
-
+        cache = st.session_state.get("_active_cities_cache", {})
+        if not isinstance(cache, dict):
+            cache = {}
+        cache[cache_key] = active
+        st.session_state["_active_cities_cache"] = cache
     return active
 
 
@@ -3544,8 +3510,18 @@ if not active_cities:
         f"{selected_date.strftime('%d/%m/%Y')} tarihinde TJK'dan yarış programı olan hipodrom bulunamadı."
     )
     st.info(
-        "Bu tarih için hipodrom listesi alınamadı. TJK Worker bağlantısını kontrol edin."
+        "TJK doğrudan bağlantısından bu tarih için hipodrom listesi alınamadı. Tarihi ve TJK bağlantı durumunu kontrol edin."
     )
+    _why = _tjk_mod.LAST_DISCOVERY_ERROR.get("message")
+    if _why:
+        st.error(f"Teknik neden: {_why}")
+    _wait = _tjk_mod._cooldown_remaining()
+    if _wait:
+        st.warning(
+            f"TJK bu sunucunun IP adresini geçici olarak sınırladı (HTTP 429). "
+            f"Yaklaşık {_wait // 60 + 1} dakika sonra sayfayı yenileyin. "
+            "Bu sürede TJK'ya yeni istek gönderilmez, böylece engel uzamaz."
+        )
     st.stop()
 
 if st.session_state.loaded_city in active_cities:
@@ -4335,7 +4311,7 @@ else:
                         if isinstance(_ranking_input[0], dict) else 0,
                     })
         elif _hist_total == 0:
-            st.warning("Gerçek analiz tamamlandı fakat TJK koşu geçmişi 0 geldi. Worker /api/tjk/horse yanıtı kontrol edilmeli.")
+            st.warning("Gerçek analiz tamamlandı fakat TJK koşu geçmişi alınamadı. At ID ve TJK AtKosuBilgileri yanıtı kontrol edilmeli.")
 
     # BİZİM SKOR ile REYTİNG birbirinden tamamen ayrıdır.
     # REYTİNG kendi 5 bileşenli motoruyla, yalnızca hedef tarihten önceki
