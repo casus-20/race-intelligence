@@ -37,28 +37,81 @@ CITY_IDS = {
 # =========================================================
 
 # =========================================================
-# HTTP CONNECTION POOL
+# TEK OTURUMLU / SIRALI TJK HTTP KATMANI
 # =========================================================
-# Her TJK thread kendi requests.Session nesnesini kullanır.
-# Böylece TCP/TLS bağlantıları mümkün olduğunca yeniden kullanılır;
-# veri şeması ve analiz mantığı değişmez.
-_SESSION_LOCAL = threading.local()
+# TJK'ya tüm uygulama tek requests.Session üzerinden bağlanır. İstekler
+# global kilitle sıraya alınır; 429 yanıtı tüm iş parçacıkları için cooldown
+# başlatır. Bu katman TJK dışındaki hiçbir servise istek göndermez.
+import os as _os
+import time as _time
+from email.utils import parsedate_to_datetime
+from datetime import timezone
+
+_HTTP_SESSION = requests.Session()
+_HTTP_SESSION.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+    "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Accept-Encoding": "gzip, deflate",
+    "Connection": "keep-alive",
+})
+_proxy = _os.environ.get("TJK_PROXY", "").strip()
+if _proxy:
+    _HTTP_SESSION.proxies.update({"http": _proxy, "https": _proxy})
+_HTTP_LOCK = threading.RLock()
+_LAST_HTTP_AT = 0.0
+_MIN_REQUEST_GAP = 1.25
+_COOLDOWN_UNTIL = 0.0
+_429_STREAK = 0
+
 
 def _get_http_session() -> requests.Session:
-    session = getattr(_SESSION_LOCAL, "session", None)
-    if session is None:
-        session = requests.Session()
-        session.headers.update({
-            "User-Agent": "Race-Intelligence-Streamlit/34",
-            "Accept": "application/json,text/plain,*/*",
-        })
-        import os
-        proxy = os.environ.get("TJK_PROXY", "").strip()
-        if proxy:
-            session.proxies.update({"http": proxy, "https": proxy})
-        _SESSION_LOCAL.session = session
-    return session
+    return _HTTP_SESSION
 
+
+def _cooldown_remaining() -> int:
+    return max(0, int(_COOLDOWN_UNTIL - _time.time()))
+
+
+def _start_cooldown(response=None, default=900):
+    global _COOLDOWN_UNTIL, _429_STREAK
+    wait = default
+    if response is not None:
+        raw = str(response.headers.get("Retry-After", "")).strip()
+        if raw.isdigit():
+            wait = int(raw)
+        elif raw:
+            try:
+                dt = parsedate_to_datetime(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                wait = max(60, int((dt - datetime.now(timezone.utc)).total_seconds()))
+            except Exception:
+                pass
+    _429_STREAK = min(_429_STREAK + 1, 5)
+    wait = min(max(int(wait), 60), 3600)
+    _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, _time.time() + wait)
+
+
+def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
+    """TJK HTTP çağrısı; seri, ortak cooldown ve 429 korumasıyla."""
+    global _LAST_HTTP_AT
+    with _HTTP_LOCK:
+        remaining = _cooldown_remaining()
+        if remaining:
+            raise RuntimeError(f"TJK HTTP 429 bekleme süresi sürüyor; yaklaşık {remaining // 60 + 1} dakika sonra yeniden deneyin.")
+        gap = _MIN_REQUEST_GAP - (_time.monotonic() - _LAST_HTTP_AT)
+        if gap > 0:
+            _time.sleep(gap)
+        response = _HTTP_SESSION.get(url, timeout=timeout, headers=headers, **kwargs)
+        _LAST_HTTP_AT = _time.monotonic()
+        if response.status_code == 429:
+            _start_cooldown(response)
+            retry = _cooldown_remaining()
+            raise RuntimeError(f"TJK HTTP 429: istekler durduruldu; yaklaşık {retry // 60 + 1} dakika beklenmeli.")
+        if response.status_code == 403:
+            _start_cooldown(response, default=300)
+        return response
 
 def normalize_text(value: Any) -> str:
     if value is None:
@@ -133,60 +186,12 @@ def format_date_tr(value: Any) -> str:
 
 TJK_BASE = "https://www.tjk.org"
 
-# Geçmiş koşu ve galop verileri Streamlit Cloud sunucusundan doğrudan TJK'ya
-# gönderilmez. Cloudflare Worker TJK bağlantısını kendi tarafında yapar.
-import os as _os
-TJK_WORKER_BASE = _os.environ.get(
-    "TJK_WORKER_URL",
-    "https://fragrant-hat-ae48.raceanaliz.workers.dev",
-).strip().rstrip("/")
-
-
-def _worker_horsedata(at_id: Any, horse: str, timeout: int = 45) -> Dict[str, Any]:
-    """Worker'ın tek çağrıda geçmiş + galop döndüren endpoint'ini çağırır."""
-    if not TJK_WORKER_BASE:
-        raise RuntimeError("TJK_WORKER_URL tanımlı değil.")
-    params = {"atId": str(at_id or "").strip(), "horse": normalize_text(horse)}
-    if not params["atId"] or not params["horse"]:
-        raise ValueError("Worker sorgusu için atId ve at adı gerekli.")
-    response = requests.get(
-        f"{TJK_WORKER_BASE}/api/tjk/horsedata",
-        params=params,
-        timeout=timeout,
-        headers={"Accept": "application/json", "User-Agent": "Race-Intelligence-Streamlit/34"},
-    )
-    response.raise_for_status()
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Cloudflare Worker JSON yerine geçersiz yanıt döndürdü (HTTP {response.status_code})."
-        ) from exc
-    if not isinstance(payload, dict):
-        raise RuntimeError("Cloudflare Worker yanıt biçimi geçersiz.")
-    if payload.get("ok") is False and not (payload.get("history") or payload.get("workouts")):
-        raise RuntimeError(f"Worker at verisi alamadı: {payload.get('errors') or payload.get('error') or payload}")
-    return payload
 DYNAMIC_CITY_IDS = {}
 DYNAMIC_VENUE_URLS = {}
 LAST_DISCOVERY_ERROR = {"message": ""}
-import time as _time
-_COOLDOWN = {"until": 0.0}          # TJK 429 verirse bu zamana kadar istek atılmaz
-_DISCOVERY_CACHE = {}               # {iso_tarih: (zaman, [hipodromlar])} tüm oturumlar için ortak
+_DISCOVERY_CACHE = {}               # {iso_tarih: (zaman, [hipodromlar])}
 _DISCOVERY_TTL = 600                # başarılı sonuç 10 dk saklanır
 
-def _cooldown_remaining() -> int:
-    return max(0, int(_COOLDOWN["until"] - _time.time()))
-
-def _start_cooldown(response=None, default=1800):
-    wait = default
-    try:
-        ra = (response.headers.get("Retry-After", "") if response is not None else "")
-        if str(ra).strip().isdigit():
-            wait = int(ra)
-    except Exception:
-        pass
-    _COOLDOWN["until"] = _time.time() + min(max(wait, 60), 3600)
 _TJK_LOG = logging.getLogger("race_intelligence.tjk")
 
 def _tjk_headers():
@@ -510,7 +515,7 @@ def _discover_tjk_venues(date_value, timeout=25):
     response = None
     for attempt in range(2):
         try:
-            response = _get_http_session().get(
+            response = _tjk_get(
                 page_url, timeout=timeout, headers=_tjk_headers()
             )
         except requests.RequestException:
@@ -608,7 +613,7 @@ def _fetch_tjk_daily(date_value, city, timeout=45):
     for path in paths:
         url = f"{TJK_BASE}{path}?{urlencode(params)}"
         try:
-            response = _get_http_session().get(
+            response = _tjk_get(
                 url, timeout=timeout, headers=_tjk_headers()
             )
             _TJK_LOG.warning("[TJK_DAILY] city=%s city_id=%s status=%s final_url=%s bytes=%s content_type=%s",
@@ -1175,7 +1180,7 @@ def get_active_cities(date_value: Any) -> List[str]:
 
 def TJK_health() -> Dict[str, Any]:
     try:
-        r=_get_http_session().get(TJK_BASE,timeout=15,headers=_tjk_headers())
+        r=_tjk_get(TJK_BASE,timeout=15,headers=_tjk_headers())
         return {"ok":r.status_code<400,"status":r.status_code,"source":TJK_BASE}
     except Exception as exc:
         return {"ok":False,"status":0,"error":str(exc)}
@@ -1435,7 +1440,7 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
 
     for url in urls:
         try:
-            response = _get_http_session().get(
+            response = _tjk_get(
                 url,
                 timeout=timeout,
                 headers={
@@ -1447,6 +1452,8 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
             )
             if response.status_code >= 400:
                 last_error = RuntimeError(f"TJK HTTP {response.status_code}")
+                if response.status_code in (403, 429):
+                    break
                 continue
 
             parser = _TJKTableParser()
@@ -1528,9 +1535,11 @@ def get_horse_workouts(horse: str, timeout: int = 45) -> Dict[str, Any]:
     errors = []
     for url in urls:
         try:
-            response = _get_http_session().get(url, timeout=timeout, headers=_tjk_headers())
+            response = _tjk_get(url, timeout=timeout, headers=_tjk_headers())
             if response.status_code >= 400:
                 errors.append(f"HTTP {response.status_code}: {url}")
+                if response.status_code in (403, 429):
+                    break
                 continue
             workouts = _parse_tjk_workouts(response.text)
             if workouts:
@@ -1553,72 +1562,28 @@ def get_horse_enrichment(
     target_surface: str = "",
     target_class: str = "",
 ) -> Dict[str, Any]:
-    """
-    At geçmişi ve galop verisini önce Cloudflare Worker'dan alır.
-    Worker erişilemezse eski doğrudan TJK bağlantısı kontrollü fallback'tir.
-    target_* parametreleri app.py ile geriye dönük uyumluluk için korunur.
-    """
+    """At geçmişi ve galoplarını doğrudan TJK'dan, sırayla alır."""
     horse_name = normalize_text(horse)
     errors: List[str] = []
 
-    # Bir çağrı ile hem geçmiş hem galop al: TJK'ya Streamlit Cloud IP'sinden
-    # çıkmak yerine mevcut Cloudflare Worker'ı kullan.
-    try:
-        payload = _worker_horsedata(at_id, horse_name, timeout=max(timeout, 35))
-        history = _extract_history_payload(payload.get("history", []))
-        raw_workouts = payload.get("workouts", [])
-        workouts = raw_workouts if isinstance(raw_workouts, list) else []
-
-        result: Dict[str, Any] = {
-            "ok": bool(history or workouts),
-            "atId": str(at_id or ""),
-            "horse": horse_name,
-            "history": history,
-            "workouts": workouts,
-            "historyCount": len(history),
-            "workoutCount": len(workouts),
-            "historySource": payload.get("historySource") or "Cloudflare Worker /api/tjk/horsedata",
-            "historyStatus": payload.get("historyStatus"),
-            "workoutStatus": payload.get("workoutStatus"),
-            "historyAttempts": payload.get("historyAttempts", []),
-            "workoutAttempts": payload.get("workoutAttempts", []),
-            "earnings": payload.get("earnings") if isinstance(payload.get("earnings"), dict)
-                        else _earnings_from_history(history),
-        }
-        if payload.get("errors"):
-            result["error"] = str(payload["errors"])
-        if history or workouts:
-            return result
-        errors.append(
-            "Worker yanıt verdi ancak geçmiş ve galop listeleri boş. "
-            f"Geçmiş denemeleri: {payload.get('historyAttempts', [])}; "
-            f"galop denemeleri: {payload.get('workoutAttempts', [])}"
-        )
-    except Exception as exc:
-        errors.append(f"Cloudflare Worker: {type(exc).__name__}: {exc}")
-
-    # Worker çağrısı başarısızsa önceki doğrudan TJK yöntemi korunur.
-    def fetch_history() -> Dict[str, Any]:
-        if at_id in (None, ""):
-            return {"ok": False, "history": [], "error": "atId yok"}
+    if at_id in (None, ""):
+        history_data = {"ok": False, "history": [], "error": "atId yok"}
+    else:
         try:
-            return get_horse_history(at_id, timeout=timeout)
+            history_data = get_horse_history(at_id, timeout=timeout)
         except Exception as exc:
-            return {"ok": False, "history": [], "error": str(exc)}
+            history_data = {"ok": False, "history": [], "error": str(exc)}
 
-    def fetch_workouts() -> Dict[str, Any]:
-        if not horse_name:
-            return {"ok": False, "workouts": [], "error": "At adı yok"}
+    # TJK isteklerini paralel göndermiyoruz. Bu, 429 riskini azaltır.
+    if _cooldown_remaining():
+        workout_data = {"ok": False, "workouts": [], "error": "TJK 429 bekleme süresi nedeniyle galop isteği gönderilmedi."}
+    elif not horse_name:
+        workout_data = {"ok": False, "workouts": [], "error": "At adı yok"}
+    else:
         try:
-            return get_horse_workouts(horse_name, timeout=timeout)
+            workout_data = get_horse_workouts(horse_name, timeout=timeout)
         except Exception as exc:
-            return {"ok": False, "workouts": [], "error": str(exc)}
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        history_future = executor.submit(fetch_history)
-        workout_future = executor.submit(fetch_workouts)
-        history_data = history_future.result()
-        workout_data = workout_future.result()
+            workout_data = {"ok": False, "workouts": [], "error": str(exc)}
 
     history = _extract_history_payload(history_data) if isinstance(history_data, dict) else []
     workouts = workout_data.get("workouts", []) if isinstance(workout_data, dict) else []
@@ -1627,41 +1592,23 @@ def get_horse_enrichment(
     if not isinstance(workouts, list):
         workouts = []
 
-    if not history and at_id not in (None, ""):
-        try:
-            direct = _direct_tjk_history(str(at_id), timeout=min(timeout, 25))
-            if direct:
-                history = direct
-                history_data = dict(history_data or {})
-                history_data["history"] = history
-                history_data["historyCount"] = len(history)
-                history_data["earnings"] = _earnings_from_history(history)
-        except Exception as exc:
-            errors.append(f"direct TJK history: {exc}")
+    for label, payload in (("TJK geçmiş", history_data), ("TJK galop", workout_data)):
+        if isinstance(payload, dict) and payload.get("error"):
+            errors.append(f"{label}: {payload['error']}")
 
-    if isinstance(history_data, dict) and history_data.get("error"):
-        errors.append(f"direct history: {history_data.get('error')}")
-    if isinstance(workout_data, dict) and workout_data.get("error"):
-        errors.append(f"direct workouts: {workout_data.get('error')}")
-
-    earnings = (
-        history_data.get("earnings")
-        if isinstance(history_data, dict) and isinstance(history_data.get("earnings"), dict)
-        else _earnings_from_history(history)
-    )
+    earnings = (history_data.get("earnings") if isinstance(history_data, dict)
+                and isinstance(history_data.get("earnings"), dict) else _earnings_from_history(history))
     return {
-        "ok": bool(history or workouts),
-        "atId": str(at_id or ""),
-        "horse": horse_name,
-        "history": history,
-        "workouts": workouts,
-        "historyCount": len(history),
-        "workoutCount": len(workouts),
+        "ok": bool(history or workouts), "atId": str(at_id or ""), "horse": horse_name,
+        "history": history, "workouts": workouts,
+        "historyCount": len(history), "workoutCount": len(workouts),
         "earnings": earnings,
-        "historySource": (
-            history_data.get("historySource", "TJK AtKosuBilgileri (doğrudan)")
-            if isinstance(history_data, dict) else "TJK (doğrudan)"
-        ),
+        "historySource": (history_data.get("historySource", "TJK AtKosuBilgileri (doğrudan)")
+                          if isinstance(history_data, dict) else "TJK (doğrudan)"),
+        "workoutSource": (workout_data.get("source", "TJK IdmanIstatistikleri (doğrudan)")
+                          if isinstance(workout_data, dict) else "TJK (doğrudan)"),
+        "historyStatus": history_data.get("status") if isinstance(history_data, dict) else None,
+        "workoutStatus": workout_data.get("status") if isinstance(workout_data, dict) else None,
         "error": " | ".join(dict.fromkeys(errors)) if errors else "",
     }
 
