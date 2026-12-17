@@ -132,6 +132,41 @@ def format_date_tr(value: Any) -> str:
 
 
 TJK_BASE = "https://www.tjk.org"
+
+# Geçmiş koşu ve galop verileri Streamlit Cloud sunucusundan doğrudan TJK'ya
+# gönderilmez. Cloudflare Worker TJK bağlantısını kendi tarafında yapar.
+import os as _os
+TJK_WORKER_BASE = _os.environ.get(
+    "TJK_WORKER_URL",
+    "https://fragrant-hat-ae48.raceanaliz.workers.dev",
+).strip().rstrip("/")
+
+
+def _worker_horsedata(at_id: Any, horse: str, timeout: int = 45) -> Dict[str, Any]:
+    """Worker'ın tek çağrıda geçmiş + galop döndüren endpoint'ini çağırır."""
+    if not TJK_WORKER_BASE:
+        raise RuntimeError("TJK_WORKER_URL tanımlı değil.")
+    params = {"atId": str(at_id or "").strip(), "horse": normalize_text(horse)}
+    if not params["atId"] or not params["horse"]:
+        raise ValueError("Worker sorgusu için atId ve at adı gerekli.")
+    response = requests.get(
+        f"{TJK_WORKER_BASE}/api/tjk/horsedata",
+        params=params,
+        timeout=timeout,
+        headers={"Accept": "application/json", "User-Agent": "Race-Intelligence-Streamlit/34"},
+    )
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Cloudflare Worker JSON yerine geçersiz yanıt döndürdü (HTTP {response.status_code})."
+        ) from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("Cloudflare Worker yanıt biçimi geçersiz.")
+    if payload.get("ok") is False and not (payload.get("history") or payload.get("workouts")):
+        raise RuntimeError(f"Worker at verisi alamadı: {payload.get('errors') or payload.get('error') or payload}")
+    return payload
 DYNAMIC_CITY_IDS = {}
 DYNAMIC_VENUE_URLS = {}
 LAST_DISCOVERY_ERROR = {"message": ""}
@@ -1519,18 +1554,50 @@ def get_horse_enrichment(
     target_class: str = "",
 ) -> Dict[str, Any]:
     """
-    Mevcut uygulama mimarisini bozmadan gerçek koşu geçmişi ve galop verisini
-    hafif TJK sayfalarından alır.
-
-    ÖNEMLİ:
-    Eski sürüm önce /horsedata çağırıyordu. Bu endpoint tek at için birden
-    fazla TJK sayfası taradığı için TJK 503/resource-limit oluşturabiliyordu.
-    Burada doğrudan mevcut /horse ve /workouts endpointleri kullanılır.
-    target_* parametreleri uygulama ile geriye dönük uyumluluk için korunur.
+    At geçmişi ve galop verisini önce Cloudflare Worker'dan alır.
+    Worker erişilemezse eski doğrudan TJK bağlantısı kontrollü fallback'tir.
+    target_* parametreleri app.py ile geriye dönük uyumluluk için korunur.
     """
     horse_name = normalize_text(horse)
     errors: List[str] = []
 
+    # Bir çağrı ile hem geçmiş hem galop al: TJK'ya Streamlit Cloud IP'sinden
+    # çıkmak yerine mevcut Cloudflare Worker'ı kullan.
+    try:
+        payload = _worker_horsedata(at_id, horse_name, timeout=max(timeout, 35))
+        history = _extract_history_payload(payload.get("history", []))
+        raw_workouts = payload.get("workouts", [])
+        workouts = raw_workouts if isinstance(raw_workouts, list) else []
+
+        result: Dict[str, Any] = {
+            "ok": bool(history or workouts),
+            "atId": str(at_id or ""),
+            "horse": horse_name,
+            "history": history,
+            "workouts": workouts,
+            "historyCount": len(history),
+            "workoutCount": len(workouts),
+            "historySource": payload.get("historySource") or "Cloudflare Worker /api/tjk/horsedata",
+            "historyStatus": payload.get("historyStatus"),
+            "workoutStatus": payload.get("workoutStatus"),
+            "historyAttempts": payload.get("historyAttempts", []),
+            "workoutAttempts": payload.get("workoutAttempts", []),
+            "earnings": payload.get("earnings") if isinstance(payload.get("earnings"), dict)
+                        else _earnings_from_history(history),
+        }
+        if payload.get("errors"):
+            result["error"] = str(payload["errors"])
+        if history or workouts:
+            return result
+        errors.append(
+            "Worker yanıt verdi ancak geçmiş ve galop listeleri boş. "
+            f"Geçmiş denemeleri: {payload.get('historyAttempts', [])}; "
+            f"galop denemeleri: {payload.get('workoutAttempts', [])}"
+        )
+    except Exception as exc:
+        errors.append(f"Cloudflare Worker: {type(exc).__name__}: {exc}")
+
+    # Worker çağrısı başarısızsa önceki doğrudan TJK yöntemi korunur.
     def fetch_history() -> Dict[str, Any]:
         if at_id in (None, ""):
             return {"ok": False, "history": [], "error": "atId yok"}
@@ -1547,8 +1614,6 @@ def get_horse_enrichment(
         except Exception as exc:
             return {"ok": False, "workouts": [], "error": str(exc)}
 
-    # Tek at seçildiğinde iki hafif endpoint aynı anda çalışır.
-    # Her istek kendi thread-local HTTP session bağlantı havuzunu kullanır.
     with ThreadPoolExecutor(max_workers=2) as executor:
         history_future = executor.submit(fetch_history)
         workout_future = executor.submit(fetch_workouts)
@@ -1557,24 +1622,11 @@ def get_horse_enrichment(
 
     history = _extract_history_payload(history_data) if isinstance(history_data, dict) else []
     workouts = workout_data.get("workouts", []) if isinstance(workout_data, dict) else []
-
     if not isinstance(history, list):
         history = []
     if not isinstance(workouts, list):
         workouts = []
 
-    # get_horse_history() zaten /horse -> /horsedata -> doğrudan TJK
-    # fallback zincirini kendi içinde tamamlar. Burada aynı zinciri ikinci
-    # kez çalıştırmıyoruz. Galop endpointi de yalnızca bir kez sorgulanır.
-    # Bu, özellikle çok atlı koşularda gereksiz HTTP çağrılarını ciddi azaltır.
-
-    if not history and isinstance(history_data, dict) and history_data.get("error"):
-        errors.append(f"horse: {history_data.get('error')}")
-    if not workouts and isinstance(workout_data, dict) and workout_data.get("error"):
-        errors.append(f"workouts: {workout_data.get('error')}")
-
-    # TJK geçmişi boş dönerse, Streamlit sunucusundan TJK'nın gerçek at geçmişini
-    # doğrudan sorgula. Bu yalnızca TJK geçmişi gerçekten boşsa çalışır.
     if not history and at_id not in (None, ""):
         try:
             direct = _direct_tjk_history(str(at_id), timeout=min(timeout, 25))
@@ -1587,36 +1639,31 @@ def get_horse_enrichment(
         except Exception as exc:
             errors.append(f"direct TJK history: {exc}")
 
-    errors = list(dict.fromkeys(errors))
+    if isinstance(history_data, dict) and history_data.get("error"):
+        errors.append(f"direct history: {history_data.get('error')}")
+    if isinstance(workout_data, dict) and workout_data.get("error"):
+        errors.append(f"direct workouts: {workout_data.get('error')}")
 
-    # TJK doğrudan at geçmişi resmi kazanç ve hangi TJK kaynağının
-    # kullanıldığını da döndürüyor. Bunları Streamlit'e aynen taşı.
-    result: Dict[str, Any] = {
+    earnings = (
+        history_data.get("earnings")
+        if isinstance(history_data, dict) and isinstance(history_data.get("earnings"), dict)
+        else _earnings_from_history(history)
+    )
+    return {
         "ok": bool(history or workouts),
+        "atId": str(at_id or ""),
+        "horse": horse_name,
         "history": history,
         "workouts": workouts,
         "historyCount": len(history),
         "workoutCount": len(workouts),
+        "earnings": earnings,
+        "historySource": (
+            history_data.get("historySource", "TJK AtKosuBilgileri (doğrudan)")
+            if isinstance(history_data, dict) else "TJK (doğrudan)"
+        ),
+        "error": " | ".join(dict.fromkeys(errors)) if errors else "",
     }
-    if isinstance(history_data, dict):
-        if isinstance(history_data.get("earnings"), dict):
-            result["earnings"] = history_data.get("earnings")
-        if history_data.get("historySource"):
-            result["historySource"] = history_data.get("historySource")
-        if history_data.get("atId"):
-            result["atId"] = history_data.get("atId")
-    if "earnings" not in result:
-        result["earnings"] = {"total": None, "year": None}
-    if isinstance(result.get("earnings"), dict):
-        derived = _earnings_from_history(history)
-        if result["earnings"].get("total") in (None, "", 0, 0.0):
-            result["earnings"]["total"] = derived.get("total")
-        if result["earnings"].get("year") in (None, "", 0, 0.0):
-            result["earnings"]["year"] = derived.get("year")
-
-    if errors:
-        result["error"] = " | ".join(errors)
-    return result
 
 # =========================================================
 # GERİYE DÖNÜK UYUMLULUK
