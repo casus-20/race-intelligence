@@ -1,6 +1,8 @@
 import requests
 import os
 import re
+import json
+import hashlib
 from datetime import date, datetime
 from typing import Any, Dict, List
 import threading
@@ -28,7 +30,7 @@ _HTTP_SESSION.headers.update({
 })
 _HTTP_LOCK = threading.RLock()
 _LAST_HTTP_AT = 0.0
-_MIN_REQUEST_GAP = 1.5
+_MIN_REQUEST_GAP = 8.0  # TJK 429 koruması: aynı IP'den istekleri seyrekleştir
 _COOLDOWN_UNTIL = 0.0
 _429_STREAK = 0
 _DISCOVERY_CACHE: Dict[str, Any] = {}
@@ -36,9 +38,58 @@ _PROGRAM_CACHE: Dict[Any, Any] = {}
 _CACHE_LOCK = threading.RLock()
 _DISCOVERY_TTL = 300
 _PROGRAM_TTL = 180
+# Başarılı at verileri ve 429 bekleme bilgisi Streamlit rerun'larında korunur.
+_TJK_CACHE_DIR = os.path.join(os.getenv("TMPDIR", "/tmp"), "race_intelligence_tjk_cache")
+_TJK_DATA_TTL = 3 * 60 * 60
+
+
+def _cooldown_file() -> str:
+    return os.path.join(_TJK_CACHE_DIR, "cooldown.json")
+
+
+def _read_json_file(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _write_json_file(path: str, payload: Any) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _data_cache_path(kind: str, at_id: Any) -> str:
+    key = hashlib.sha256(f"{kind}:{str(at_id)}".encode("utf-8")).hexdigest()
+    return os.path.join(_TJK_CACHE_DIR, f"{key}.json")
+
+
+def _load_at_data_cache(kind: str, at_id: Any):
+    obj = _read_json_file(_data_cache_path(kind, at_id))
+    if not isinstance(obj, dict) or _time.time() - float(obj.get("saved_at", 0)) > _TJK_DATA_TTL:
+        return None
+    return obj.get("data")
+
+
+def _save_at_data_cache(kind: str, at_id: Any, data: Any) -> None:
+    _write_json_file(_data_cache_path(kind, at_id), {"saved_at": _time.time(), "data": data})
 
 
 def _cooldown_remaining() -> int:
+    global _COOLDOWN_UNTIL
+    persisted = _read_json_file(_cooldown_file())
+    if isinstance(persisted, dict):
+        try:
+            _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, float(persisted.get("until", 0)))
+        except Exception:
+            pass
     return max(0, int(_COOLDOWN_UNTIL - _time.time()))
 
 
@@ -60,6 +111,7 @@ def _start_cooldown(response=None, default=900):
     _429_STREAK = min(_429_STREAK + 1, 5)
     wait = max(wait, min(900 * (2 ** (_429_STREAK - 1)), 3600))
     _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, _time.time() + min(wait, 3600))
+    _write_json_file(_cooldown_file(), {"until": _COOLDOWN_UNTIL, "streak": _429_STREAK})
 
 
 def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
@@ -1164,6 +1216,9 @@ def get_horse_history(at_id: Any, timeout: int = 45) -> Dict[str, Any]:
     """Atın tüm geçmiş koşularını TJK'nın açık AtKosuBilgileri sayfasından alır."""
     if at_id in (None, ""):
         return {"ok": False, "history": [], "historyCount": 0, "error": "atId yok"}
+    cached = _load_at_data_cache("history", at_id)
+    if isinstance(cached, dict) and cached.get("ok") and isinstance(cached.get("history"), list):
+        return cached
     try:
         history = _direct_tjk_history(str(at_id), timeout=min(timeout, 35))
         if not history:
@@ -1172,12 +1227,14 @@ def get_horse_history(at_id: Any, timeout: int = 45) -> Dict[str, Any]:
                 "error": "TJK AtKosuBilgileri sayfası açıldı ancak geçmiş koşu satırı bulunamadı.",
                 "historySource": "TJK AtKosuBilgileri (açık sayfa)", "atId": str(at_id),
             }
-        return {
+        result = {
             "ok": True, "history": history, "historyCount": len(history),
             "earnings": _earnings_from_history(history),
             "historySource": "TJK AtKosuBilgileri (açık sayfa)",
             "atId": str(at_id),
         }
+        _save_at_data_cache("history", at_id, result)
+        return result
     except Exception as exc:
         return {
             "ok": False, "history": [], "historyCount": 0,
@@ -1196,14 +1253,18 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
     horse_name = normalize_text(horse)
     if not horse_name and at_id in (None, ""):
         return {"ok": False, "workouts": [], "error": "At adı/AtId yok"}
+    if at_id not in (None, ""):
+        cached = _load_at_data_cache("workouts", at_id)
+        if isinstance(cached, dict) and cached.get("ok") and isinstance(cached.get("workouts"), list):
+            return cached
 
     from urllib.parse import quote
     urls = []
     if at_id not in (None, ""):
         urls.append(
-            f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_AtId={quote(str(at_id))}"
+            f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?1=1&QueryParameter_AtId={quote(str(at_id))}"
         )
-    if horse_name:
+    elif horse_name:
         urls.extend([
             f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_ATADI={quote(horse_name)}",
             f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_AtAdi={quote(horse_name)}",
@@ -1291,8 +1352,12 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
                     except Exception:
                         return datetime.min
                 workouts.sort(key=workout_date_key, reverse=True)
-                return {"ok": True, "workouts": workouts, "workoutCount": len(workouts),
-                        "workoutSource": "TJK IdmanIstatistikleri (AtId ile doğrudan)"}
+                result = {"ok": True, "workouts": workouts, "workoutCount": len(workouts),
+                          "workoutSource": "TJK IdmanIstatistikleri (AtId ile doğrudan)",
+                          "atId": str(at_id) if at_id not in (None, "") else ""}
+                if at_id not in (None, ""):
+                    _save_at_data_cache("workouts", at_id, result)
+                return result
             last_error = RuntimeError("TJK idman sayfası açıldı ancak tarihli ve dereceli galop satırı ayrıştırılamadı.")
         except Exception as exc:
             last_error = exc
@@ -1309,7 +1374,13 @@ def get_horse_enrichment(
     """At geçmişi ve galoplarını doğrudan TJK'dan, seri ve ortak limit kontrolüyle alır."""
     # Aynı at için iki eşzamanlı TJK isteği üretme; 429 riskini azalt.
     history_data = get_horse_history(at_id, timeout=timeout)
-    workout_data = get_horse_workouts(horse, at_id=at_id, timeout=timeout)
+    # İlk kaynak 429 verdiyse ikinci kaynağa da istek atma; mevcut galop önbelleği varsa onu kullan.
+    if _cooldown_remaining():
+        workout_data = _load_at_data_cache("workouts", at_id) or {
+            "ok": False, "workouts": [], "error": "TJK ortak bekleme süresinde; yeni istek gönderilmedi."
+        }
+    else:
+        workout_data = get_horse_workouts(horse, at_id=at_id, timeout=timeout)
     history = history_data.get("history", []) if isinstance(history_data, dict) else []
     workouts = workout_data.get("workouts", []) if isinstance(workout_data, dict) else []
     history = history if isinstance(history, list) else []
