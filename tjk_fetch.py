@@ -27,7 +27,7 @@ _HTTP_SESSION.headers.update({
 })
 _HTTP_LOCK = threading.RLock()
 _LAST_HTTP_AT = 0.0
-_MIN_REQUEST_GAP = 6.0
+_MIN_REQUEST_GAP = 1.5
 _COOLDOWN_UNTIL = 0.0
 _429_STREAK = 0
 _DISCOVERY_CACHE: Dict[str, Any] = {}
@@ -57,10 +57,7 @@ def _start_cooldown(response=None, default=900):
             except Exception:
                 pass
     _429_STREAK = min(_429_STREAK + 1, 5)
-    # Retry-After varsa TJK'nın bildirdiği süreye uy; yoksa kontrollü
-    # 60/120/240/480/600 saniyelik artan bekleme uygula.
-    if response is None or not str(response.headers.get("Retry-After", "")).strip():
-        wait = max(wait, min(60 * (2 ** (_429_STREAK - 1)), 600))
+    wait = max(wait, min(900 * (2 ** (_429_STREAK - 1)), 3600))
     _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, _time.time() + min(wait, 3600))
 
 
@@ -85,11 +82,9 @@ def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
         return response
 
 
-
 def tjk_cooldown_remaining() -> int:
-    """TJK rate-limit beklemesinin kalan saniyesi."""
+    """TJK 403/429 ortak bekleme süresinin kalan saniyesi."""
     return _cooldown_remaining()
-
 
 def _get_http_session() -> requests.Session:
     # Geriye dönük uyumluluk; tüm çağrılar ortak oturum kullanır.
@@ -240,7 +235,7 @@ def _join_origin_fields(horse: Dict[str, Any]) -> str:
     sire = _first_anycase(horse, "BABAADI", "BABA_ADI", "BABA", "SIRE", "FATHER", "SIRENAME", default="")
     dam = _first_anycase(horse, "ANNEADI", "ANNE_ADI", "ANNE", "DAM", "MOTHER", "DAMNAME", default="")
     damsire = _first_anycase(
-        horse, "ANNEBABA", "ANNE_BABASI", "ANNEBABASI", "ANNEBABASIADI", "ANNE_BABASI_ADI",
+        horse, "ANNEBABASI", "ANNE_BABASI", "ANNEBABASIADI", "ANNE_BABASI_ADI",
         "DAMSIRe", "DAMSIRE", "BROODMARE_SIRE", "MOTHERSIRE", default=""
     )
     sire, dam, damsire = map(normalize_text, (sire, dam, damsire))
@@ -342,13 +337,8 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     h = dict(horse)
     # TJK günlük JSON alanları farklı sürümlerde farklı büyük/küçük harfle gelebilir.
     # At kimliği için program numarası kesinlikle kullanılmaz.
-    # TJK full/{KEY}.json şemasında:
-    #   KOD = sayısal AtId (ör. 101388)
-    #   KEY = 32 karakterli program kayıt anahtarı; AtId DEĞİLDİR.
-    # Bu nedenle KOD önceliklidir, KEY kesinlikle AtId olarak kullanılmaz.
-    at_id = _first_anycase(h, "KOD", "ATID", "AT_ID", "ATKOD", "HORSEID", "HORSE_ID", "ID", default="")
-    h["atId"] = str(at_id).strip() if at_id not in (None, "") else ""
-    h["at_id"] = h["atId"]
+    at_id = _first_anycase(h, "ATID", "AT_ID", "ATKOD", "HORSEID", "HORSE_ID", "KOD", "ID", default="")
+    h["atId"] = str(at_id) if at_id not in (None, "") else ""
     h["name"] = _first_anycase(h, "AD", "ATADI", "AT_ADI", "AtAdi", "NAME", "HORSE", "HORSE_NAME", default="")
     h["no"] = _first_anycase(h, "NO", "S", "NUMARA", "NUMBER", "HORSE_NO", default="")
     h["age"] = _first_anycase(h, "YAS", "YAŞ", "AGE", default="")
@@ -378,17 +368,9 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
         h["origin"] = origin
         h["orijin"] = origin
         h["baba_anne"] = origin
-    h["sire"] = _first_anycase(h, "BABA", "BABAADI", "BABA_ADI", "SIRE", default="")
-    h["dam"] = _first_anycase(h, "ANNE", "ANNEADI", "ANNE_ADI", "DAM", default="")
-    h["dam_sire"] = _first_anycase(h, "ANNEBABA", "ANNEBABASI", "ANNE_BABASI", "ANNEBABASIADI", "DAMSIRE", default="")
-    # TJK SON6 / SON6_ARR günlük program verisinde hazırdır.
-    son6_arr = _first_anycase(h, "SON6_ARR", "SON6ARR", default=[])
-    if isinstance(son6_arr, list) and son6_arr:
-        vals = [normalize_text(x.get("text", "")) for x in son6_arr if isinstance(x, dict)]
-        vals = [x for x in vals if x]
-        if vals:
-            h["last6"] = "".join(vals)
-            h["form"] = h["last6"]
+    h["sire"] = _first_anycase(h, "BABAADI", "BABA_ADI", "BABA", "SIRE", default="")
+    h["dam"] = _first_anycase(h, "ANNEADI", "ANNE_ADI", "ANNE", "DAM", default="")
+    h["dam_sire"] = _first_anycase(h, "ANNEBABASI", "ANNE_BABASI", "ANNEBABASIADI", "DAMSIRE", default="")
     return h
 
 
@@ -639,8 +621,6 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
         or result.get("horse_id")
         or result.get("horseKey")
         or result.get("horse_key")
-        or result.get("KOD")
-        or result.get("kod")
         or result.get("id")
         or result.get("Id")
         or ""
