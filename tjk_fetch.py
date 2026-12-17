@@ -204,6 +204,54 @@ def _first(d: Dict[str, Any], *keys, default=""):
     return default
 
 
+def _key_norm(value: Any) -> str:
+    text = normalize_text(value).lower()
+    text = (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
+                .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
+    return re.sub(r"[^a-z0-9]+", "", text)
+
+def _first_anycase(d: Dict[str, Any], *keys, default=""):
+    """TJK JSON alanlarını büyük/küçük harf ve Türkçe karakter farkıyla bulur."""
+    if not isinstance(d, dict):
+        return default
+    wanted = {_key_norm(k) for k in keys}
+    for key, value in d.items():
+        if _key_norm(key) in wanted and value not in (None, "", "-", "—", "–"):
+            return value
+    return default
+
+def _join_origin_fields(horse: Dict[str, Any]) -> str:
+    """TJK baba-anne/anne babası alanlarını tek, kayıpsız orijin metnine çevirir."""
+    full = _first_anycase(
+        horse, "ORIJIN", "ORIGIN", "PEDIGREE", "BABA_ANNE", "BABAANNE",
+        "ORIJINBILGISI", "ORIGININFO", "PEDIGREEINFO", "BABA-ANNE", default=""
+    )
+    if full:
+        return normalize_text(full)
+    sire = _first_anycase(horse, "BABAADI", "BABA_ADI", "BABA", "SIRE", "FATHER", "SIRENAME", default="")
+    dam = _first_anycase(horse, "ANNEADI", "ANNE_ADI", "ANNE", "DAM", "MOTHER", "DAMNAME", default="")
+    damsire = _first_anycase(
+        horse, "ANNEBABASI", "ANNE_BABASI", "ANNEBABASIADI", "ANNE_BABASI_ADI",
+        "DAMSIRe", "DAMSIRE", "BROODMARE_SIRE", "MOTHERSIRE", default=""
+    )
+    sire, dam, damsire = map(normalize_text, (sire, dam, damsire))
+    if sire and dam:
+        return f"{sire} - {dam}" + (f" / {damsire}" if damsire else "")
+    if sire or dam:
+        return sire or dam
+    return ""
+
+def _clean_form_value(value: Any) -> str:
+    """Son 6 alanındaki sayısal işaret artefaktını temizler; yarış sembollerini korur."""
+    text = normalize_text(value)
+    if not text:
+        return ""
+    # TJK SON6 alanı bazen 6 haneli form dizisinin önüne eksi işareti koyuyor.
+    if re.fullmatch(r"-\s*\d{1,6}", text):
+        text = text.lstrip("-").strip()
+    return text
+
+
 def _json_rows(payload: Any) -> List[Any]:
     if isinstance(payload, list):
         return payload
@@ -283,22 +331,42 @@ def _discover_tjk_venues(date_value: Any, timeout: int = 25) -> List[str]:
 
 def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     h = dict(horse)
-    # KOD atın TJK kimliğidir; KEY koşucu/katılımcı anahtarı olabilir.
-    h["atId"] = str(_first(h, "KOD", "ATID", "AtId", "atId", "horseId", "id", default=""))
-    h["name"] = _first(h, "AD", "ATADI", "AtAdi", "name", "horseName")
-    h["no"] = _first(h, "NO", "S", "NUMARA", "number", "no")
-    h["age"] = _first(h, "YAS", "YAŞ", "age", "yas")
-    h["weight"] = _first(h, "KILO", "SIKLET", "SİKLET", "weight")
-    h["jockey"] = _first(h, "JOKEYADI", "JOKEY", "Jokey", "jockey")
-    h["trainer"] = _first(h, "ANTRENORADI", "ANT", "ANTRENOR", "trainer")
-    h["owner"] = _first(h, "SAHIPADI", "SAHIP", "owner")
-    h["hp"] = _first(h, "HP", "HANDIKAP", "hp")
-    h["last6"] = _first(h, "SON6", "SON6Y", "SON_ALTI", "last6")
-    h["form"] = _first(h, "FORMA", "FORM", "form", default=h["last6"])
-    h["agf"] = _first(h, "AGF1", "AGF", "agf")
-    h["odds"] = _first(h, "GANYAN", "GNY", "ODDS", "odds")
-    h["st"] = _first(h, "START", "ST", "KULVAR", "st")
-    h["kgs"] = _first(h, "KGS", "kgs")
+    # TJK günlük JSON alanları farklı sürümlerde farklı büyük/küçük harfle gelebilir.
+    # At kimliği için program numarası kesinlikle kullanılmaz.
+    at_id = _first_anycase(h, "ATID", "AT_ID", "ATKOD", "HORSEID", "HORSE_ID", "KOD", "ID", default="")
+    h["atId"] = str(at_id) if at_id not in (None, "") else ""
+    h["name"] = _first_anycase(h, "AD", "ATADI", "AT_ADI", "AtAdi", "NAME", "HORSE", "HORSE_NAME", default="")
+    h["no"] = _first_anycase(h, "NO", "S", "NUMARA", "NUMBER", "HORSE_NO", default="")
+    h["age"] = _first_anycase(h, "YAS", "YAŞ", "AGE", default="")
+    h["weight"] = _first_anycase(h, "KILO", "SIKLET", "SİKLET", "WEIGHT", default="")
+    h["jockey"] = _first_anycase(h, "JOKEYADI", "JOKEY", "JOKEY_ADI", "JOCKEY", default="")
+    h["trainer"] = _first_anycase(h, "ANTRENORADI", "ANTRENOR", "ANT", "TRAINER", default="")
+    h["owner"] = _first_anycase(h, "SAHIPADI", "SAHIP", "SAHİP", "OWNER", default="")
+    h["hp"] = _first_anycase(h, "HP", "HANDIKAP", "HANDIKAPPUANI", "RATING", default="")
+
+    # TJK ekranında gösterilen SON 6 Y. alanı SON6Y'dir. SON6 bazı JSON
+    # sürümlerinde işaretli/yardımcı bir değer içerdiğinden öncelik SON6Y'de.
+    form_value = _first_anycase(h, "SON6Y", "SON_ALTI_Y", "SONALTIY", "LAST6", "LASTSIX", "SON6", "SON_ALTI", default="")
+    h["last6"] = _clean_form_value(form_value)
+    h["form"] = _clean_form_value(_first_anycase(h, "FORMA", "FORM", default=h["last6"])) or h["last6"]
+
+    h["agf"] = _first_anycase(h, "AGF1", "AGF", default="")
+    h["odds"] = _first_anycase(h, "GANYAN", "GNY", "ODDS", default="")
+    h["st"] = _first_anycase(h, "START", "ST", "KULVAR", default="")
+    h["kgs"] = _first_anycase(h, "KGS", default="")
+    h["s20"] = _first_anycase(h, "S20", "SON20", default="")
+    h["bestTime"] = _first_anycase(h, "EID", "EİD", "ENIYIDERECE", "BESTTIME", default="")
+
+    # Orijin: tam metin varsa aynen kullan; ayrı baba/anne/anne-babası alanları
+    # varsa TJK'nın Baba - Anne / Anne Babası biçiminde birleştir.
+    origin = _join_origin_fields(h)
+    if origin:
+        h["origin"] = origin
+        h["orijin"] = origin
+        h["baba_anne"] = origin
+    h["sire"] = _first_anycase(h, "BABAADI", "BABA_ADI", "BABA", "SIRE", default="")
+    h["dam"] = _first_anycase(h, "ANNEADI", "ANNE_ADI", "ANNE", "DAM", default="")
+    h["dam_sire"] = _first_anycase(h, "ANNEBABASI", "ANNE_BABASI", "ANNEBABASIADI", "DAMSIRE", default="")
     return h
 
 
@@ -508,6 +576,21 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
         or result.get("last6")
         or ""
     )
+
+    origin = result.get("origin") or result.get("orijin") or result.get("Orijin") or result.get("pedigree") or result.get("baba_anne") or _join_origin_fields(result)
+    if origin:
+        result["origin"] = normalize_text(origin)
+        result["orijin"] = normalize_text(origin)
+        result["baba_anne"] = normalize_text(origin)
+
+    # Form alanında SON6Y, SON6 yardımcı alanından önce gelir.
+    normalized_form = _clean_form_value(
+        result.get("form") or result.get("Forma") or result.get("SON6Y")
+        or result.get("son6y") or result.get("last6") or result.get("SON6") or ""
+    )
+    if normalized_form:
+        result["form"] = normalized_form
+        result["last6"] = normalized_form
 
     result["trainer"] = (
         result.get("trainer")
@@ -1078,9 +1161,10 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
         "atadi": "horse", "irk": "breed", "cins": "sex", "cinsiyet": "sex", "yas": "age",
         "1400m": "m1400", "1200m": "m1200", "1000m": "m1000", "800m": "m800",
         "600m": "m600", "400m": "m400", "200m": "m200",
-        "durum": "status", "itarihi": "date", "ihip": "city", "ihipodrom": "city",
+        "durum": "status", "itarihi": "date", "tarih": "date", "ihip": "city", "ihipodrom": "city",
         "pdur": "track_position", "pist": "surface", "itur": "type", "ituru": "type", "ituruu": "type",
-        "ijokeyi": "jockey", "detay": "detail",
+        "ijokeyi": "jockey", "detay": "detail", "1400": "m1400", "1200": "m1200",
+        "1000": "m1000", "800": "m800", "600": "m600", "400": "m400", "200": "m200",
     }
     last_error = None
     for url in urls:
@@ -1096,7 +1180,9 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
             header_map: Dict[int, str] = {}
             for ri, cells in enumerate(rows):
                 headers = [norm_header(c[0]) for c in cells]
-                if "itarihi" in headers and ("400m" in headers or "600m" in headers):
+                has_date = any(h in headers for h in ("itarihi", "tarih"))
+                has_distance = any(h in headers for h in ("400m", "600m", "400", "600", "m400", "m600"))
+                if has_date and has_distance:
                     header_idx = ri
                     header_map = {i: aliases[h] for i, h in enumerate(headers) if h in aliases}
                     break
@@ -1127,11 +1213,11 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
                     for ci, key in header_map.items():
                         if ci < len(values):
                             row[key] = values[ci]
-                else:
-                    keys = ["horse", "breed", "sex", "age", "m1400", "m1200", "m1000", "m800",
-                            "m600", "m400", "m200", "status", "date", "city", "track_position",
-                            "surface", "type", "jockey", "detail"]
-                    row.update({key: values[i] for i, key in enumerate(keys) if i < len(values)})
+                keys = ["horse", "breed", "sex", "age", "m1400", "m1200", "m1000", "m800",
+                        "m600", "m400", "m200", "status", "date", "city", "track_position",
+                        "surface", "type", "jockey", "detail"]
+                if not header_map or not any(row.get(k) for k in ("m1400", "m1200", "m1000", "m800", "m600", "m400", "m200")):
+                    row.update({key: values[i] for i, key in enumerate(keys) if i < len(values) and key not in row})
 
                 # TJK bazen boş süre alanlarını boş string döndürür; sadece gerçek
                 # süre bulunan idmanları kabul et, 400m sprint tek başına da geçerlidir.
