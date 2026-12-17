@@ -364,102 +364,113 @@ def _parse_tjk_workouts(html):
 
 
 
-def _discover_tjk_venues(date_value, timeout=25):
-    """Verilen TJK günlük program ana sayfasından o tarihin tüm yerli/yabancı hipodrom linklerini çıkarır."""
-    from urllib.parse import urljoin, urlparse, parse_qs, quote
+def _extract_tjk_venues_from_html(html: str) -> Dict[str, Dict[str, Any]]:
+    """TJK Info/Page günlük program HTML'sindeki gerçek hipodromları çıkarır.
+
+    TJK'nın Info/Page yanıtında koşu panelleri `sehir` niteliği taşır
+    (ör. <div id="229097" sehir="Antalya">); sayfa ayrıca
+    `<div class="program" id="Antalya">` biçiminde şehir bilgisini içerir.
+    Bu HTML yapısı esas alınır; tahmini Info/Data URL'leri kullanılmaz.
+    """
     from html import unescape
+    from urllib.parse import urlparse, parse_qs
+
+    source = unescape(html or "")
+    found: Dict[str, Dict[str, Any]] = {}
+
+    # Birincil: gerçek koşu panellerindeki sehir niteliği.
+    for match in re.finditer(r'<(?:div|section)\b([^>]*)>', source, re.I | re.S):
+        attrs = match.group(1)
+        city_match = re.search(r'\bsehir\s*=\s*([\"\'])(.*?)\1', attrs, re.I | re.S)
+        if not city_match:
+            continue
+        name = normalize_text(city_match.group(2))
+        if not name:
+            continue
+        canonical = _canonical_city_name(name)
+        cid = CITY_IDS.get(canonical)
+        if cid is not None:
+            found[canonical] = {"id": cid, "url": ""}
+
+    # İkinci: TJK program kapsayıcısının id'si (ör. id="Antalya").
+    for match in re.finditer(r'<div\b([^>]*)>', source, re.I | re.S):
+        attrs = match.group(1)
+        if not re.search(r'\bclass\s*=\s*([\"\'])[^\"\']*\bprogram\b', attrs, re.I):
+            continue
+        id_match = re.search(r'\bid\s*=\s*([\"\'])(.*?)\1', attrs, re.I | re.S)
+        if not id_match:
+            continue
+        name = normalize_text(id_match.group(2))
+        canonical = _canonical_city_name(name)
+        cid = CITY_IDS.get(canonical)
+        if cid is not None:
+            found.setdefault(canonical, {"id": cid, "url": ""})
+
+    # Sayfa içinde gerçekten bulunan şehir bağlantıları varsa onları da ekle.
+    for match in re.finditer(r'<a\b([^>]*)href\s*=\s*([\"\'])(.*?)\2([^>]*)>([\s\S]*?)</a>', source, re.I):
+        href = match.group(3).replace("&amp;", "&")
+        params = parse_qs(urlparse(href).query)
+        raw_name = (params.get("SehirAdi") or params.get("sehirAdi") or [""])[0]
+        raw_id = (params.get("SehirId") or params.get("sehirId") or [""])[0]
+        name = normalize_text(raw_name or _html_text(match.group(5)))
+        canonical = _canonical_city_name(name)
+        cid = int(raw_id) if raw_id.isdigit() else CITY_IDS.get(canonical)
+        if canonical and cid is not None:
+            found[canonical] = {"id": cid, "url": href}
+
+    return found
+
+
+def _discover_tjk_venues(date_value, timeout=25):
+    """Hipodromları tek bir resmi Info/Page yanıtının HTML'sinden keşfeder.
+
+    Info/Data endpoint'leri 429 döndürdüğü için çağrılmaz. TJK'nın gerçek
+    günlük program görünümü olan Info/Page kullanılır. 429 durumunda başka
+    endpoint'lere veya şehir başına deneme isteklerine geçilmez.
+    """
+    from urllib.parse import quote
+    from datetime import timedelta
 
     iso = normalize_date(date_value)
     dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
-    # TJK'nın şehir sekmeleri artık Info/Data endpoint'inde sunuluyor.
-    # Info/Page ana görünüm; şehir linklerinin kaynağı değildir.
     era = "&Era=today" if iso == datetime.now().strftime("%Y-%m-%d") else ""
-    # TJK arayüzünün dağıtımına göre aynı Data sayfası iki route altında sunulabiliyor.
-    # İlk çalışan kaynağı kullan; gereksiz tekrar istekleri gönderme.
-    urls = [
-        f"{TJK_BASE}/TR/Kurumsal/Info/Data/GunlukYarisProgrami?QueryParameter_Tarih={quote(dmy)}{era}",
-        f"{TJK_BASE}/TR/YarisSever/Info/Data/GunlukYarisProgrami?QueryParameter_Tarih={quote(dmy)}{era}",
-    ]
-    found = {}
-    errors = []
+    page_url = (
+        f"{TJK_BASE}/TR/YarisSever/Info/Page/GunlukYarisProgrami"
+        f"?QueryParameter_Tarih={quote(dmy)}{era}"
+    )
 
-    for page_url in urls:
-        try:
-            response = _get_http_session().get(page_url, timeout=timeout, headers=_tjk_headers())
-            _TJK_LOG.warning("[TJK_DISCOVERY] status=%s final_url=%s bytes=%s content_type=%s",
-                             response.status_code, response.url, len(response.content),
-                             response.headers.get("content-type", ""))
-            if response.status_code >= 400:
-                errors.append(f"HTTP {response.status_code}: {response.url}")
-                continue
-            html = response.text or ""
-            # Önce gerçek anchor bağlantılarını standart kütüphane ile oku.
-            candidates = []
-            for anchor in re.finditer(
-                r"""<a\b([^>]*)href\s*=\s*([\'"])(.*?)\2([^>]*)>([\s\S]*?)</a>""",
-                html,
-                re.I,
-            ):
-                href = unescape(anchor.group(3)).replace("&amp;", "&")
-                link_text = _html_text(anchor.group(5))
-                if re.search(r"GunlukYarisProgrami|Kayitlar", href, re.I):
-                    candidates.append((href, link_text))
+    response = _get_http_session().get(
+        page_url, timeout=timeout, headers=_tjk_headers()
+    )
+    _TJK_LOG.warning(
+        "[TJK_DISCOVERY] endpoint=Info/Page status=%s final_url=%s bytes=%s content_type=%s",
+        response.status_code, response.url, len(response.content),
+        response.headers.get("content-type", "")
+    )
+    if response.status_code == 429:
+        retry_after = response.headers.get("Retry-After", "")
+        raise RuntimeError(
+            "TJK günlük program sayfası HTTP 429 döndürdü; erişim TJK tarafından "
+            f"sınırlandı. Retry-After={retry_after or 'belirtilmedi'}. "
+            "Başka endpoint veya proxy denenmedi."
+        )
+    response.raise_for_status()
 
-            # Bazı TJK sürümlerinde şehir linkleri script/JSON içine gömülüyor.
-            # Bu nedenle sayfa kaynağındaki URL benzeri parçaları da tara.
-            for match in re.finditer(r"(?:href\s*=\s*['\"]|(?:\\/)?TR\\/)[^'\"]{0,1200}(?:GunlukYarisProgrami|Kayitlar)[^'\"]{0,1200}", html, re.I):
-                raw = match.group(0).strip().strip("'\"")
-                raw = raw.replace("\\/", "/").replace("&amp;", "&").replace("\u0026", "&")
-                candidates.append((raw, ""))
-
-            for href, link_text in candidates:
-                absolute = urljoin(TJK_BASE, href)
-                parsed = urlparse(absolute)
-                params = parse_qs(parsed.query)
-                ids = params.get("SehirId") or params.get("sehirId") or params.get("sehirID") or []
-                names = params.get("SehirAdi") or params.get("sehirAdi") or params.get("Sehir") or []
-                name = normalize_text(names[0] if names else link_text)
-                name = re.sub(r"\s*\([^)]*\)\s*$", "", name).strip()
-                if not name:
-                    continue
-                # SehirId her TJK sayfa sürümünde linkte bulunmayabilir;
-                # yerli hipodromlarda bilinen ID yalnızca eksik parametreyi tamamlar.
-                canonical = _canonical_city_name(name)
-                raw_id = ids[0] if ids else None
-                cid = int(raw_id) if raw_id and str(raw_id).isdigit() else CITY_IDS.get(canonical)
-                if cid is None:
-                    # Yabancı hipodromlar için kimlik olmadan tahmin yapılmaz.
-                    continue
-                # Aynı şehrin tekrar eden linkleri içinden tam program sayfasını sakla.
-                key = _canonical_city_name(name)
-                found[key] = {"id": cid, "url": absolute}
-
-            _TJK_LOG.warning("[TJK_DISCOVERY] parsed_candidate_count=%s known_venues=%s",
-                             len(candidates), list(found.keys()))
-            if found:
-                break
-        except Exception as exc:
-            errors.append(f"{page_url}: {type(exc).__name__}: {exc}")
-            _TJK_LOG.exception("[TJK_DISCOVERY] request/parse failed url=%s", page_url)
-
-    if not found:
-        _TJK_LOG.error("[TJK_DISCOVERY] no venue links found; errors=%s", errors)
+    found = _extract_tjk_venues_from_html(response.text or "")
     DYNAMIC_CITY_IDS.clear()
     DYNAMIC_CITY_IDS.update({name: item["id"] for name, item in found.items()})
     DYNAMIC_VENUE_URLS.clear()
     DYNAMIC_VENUE_URLS.update({name: item["url"] for name, item in found.items()})
 
-    # Şehir sekmesi sayfası yanıt vermiyorsa, sabit TJK şehir ID'leriyle
-    # programı olan hipodromları doğrudan doğrula. Her şehir yalnızca bir kez denenir.
+    _TJK_LOG.warning(
+        "[TJK_DISCOVERY] parsed_venue_count=%s venues=%s",
+        len(found), list(found.keys())
+    )
     if not found:
-        for city in CITY_IDS:
-            try:
-                payload = _fetch_tjk_daily(target, city, timeout=min(timeout, 12))
-                if payload.get("races"):
-                    found[_canonical_city_name(city)] = {"id": CITY_IDS[city], "url": payload.get("sourceUrl", "")}
-            except Exception as exc:
-                _TJK_LOG.info("[TJK_DISCOVERY_FALLBACK] city=%s skipped: %s", city, exc)
-
+        _TJK_LOG.error(
+            "[TJK_DISCOVERY] Info/Page yanıtında sehir/program bilgisi bulunamadı; url=%s",
+            response.url
+        )
     return list(found)
 
 
@@ -1033,7 +1044,7 @@ def _TJK_result_matches_target(data: Dict[str, Any], target_date: str, requested
 
 
 def get_active_cities(date_value: Any) -> List[str]:
-    """Hipodromları TJK resmi Data sekmesinden keşfeder; gereksiz şehir sorgusu üretmez."""
+    """Hipodromları tek resmi TJK Info/Page HTML yanıtından keşfeder."""
     target = normalize_date(date_value)
     _TJK_LOG.warning("[TJK_CITIES] start target_date=%s", target)
     try:
@@ -1042,8 +1053,8 @@ def get_active_cities(date_value: Any) -> List[str]:
         _TJK_LOG.exception("[TJK_CITIES] venue discovery failed: %s", exc)
         return []
 
-    # Data sayfasındaki sekmeler seçilen tarihin hipodromlarını listeler.
-    # Her şehir için tekrar HTTP isteği atmak yerine bu listeyi kullan.
+    # Yalnızca Info/Page yanıtında gerçekten bulunan hipodromları döndür.
+    # Şehir başına keşif isteği gönderilmez.
     active, seen = [], set()
     for city in discovered:
         canonical = _canonical_city_name(city)
