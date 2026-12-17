@@ -848,19 +848,19 @@ def _normalize_history_row(row: Any) -> Dict[str, Any] | None:
         return out
 
     if isinstance(row, (list, tuple)):
-        # TJK AtKosuBilgileri tablosunun bilinen kolon sırası.
+        # TJK AtKosuBilgileri güncel HTML sırası:
+        # Tarih, Şehir, Msf, Pist, S (bitiriş), Derece, Sıklet, Takı,
+        # Jokey, St (start/kulvar), Gny, Grup, K. No-K. Adı, Kcins,
+        # Ant., Sahip, HP, İkramiye, S20, Video, Foto.
         cols = [
-            "date", "city", "distance", "surface", "post", "time",
-            "weight", "jockey", "group", "raceName", "raceType",
-            "trainer", "owner", "hp", "prize", "l20",
+            "date", "city", "distance", "surface", "place", "time",
+            "weight", "equipment", "jockey", "post", "odds", "group",
+            "raceName", "raceType", "trainer", "owner", "hp", "prize", "l20",
         ]
         vals = list(row)
-        if len(vals) < 3:
+        if len(vals) < 6:
             return None
         out = {cols[i]: _clean_value(vals[i]) for i in range(min(len(vals), len(cols)))}
-        # Bazı tablolar sıralamayı ayrıca taşıyabilir.
-        if len(vals) > 16:
-            out["place"] = _clean_value(vals[16])
         return out
     return None
 
@@ -1017,10 +1017,9 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
     Eski parser bu iki alanı karıştırıyor ve 16 kolonluk eski şemaya zorladığı
     için geçmiş verisini BİZİM SKOR'a kullanılabilir biçimde aktaramıyordu.
     """
+    # TJK'nın herkese açık at geçmişi sayfası; VHS/X-Auth gerektirmez.
     urls = [
-        f"https://www.tjk.org/TR/kurumsal/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={at_id}",
-        f"https://www.tjk.org/TR/map/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={at_id}",
-        f"https://www.tjk.org/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={at_id}",
+        f"https://www.tjk.org/TR/yarissever/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={at_id}"
     ]
     last_error = None
 
@@ -1103,6 +1102,22 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
                     parsed.append(nr)
 
             if parsed:
+                # TJK sayfası sonuç sayısını HTML içinde ayrıca bildiriyor.
+                # Bu sayı ayrıştırılan satırdan fazlaysa eksik geçmişi tam veri
+                # gibi döndürme; analiz motoru eksik veriyle çalışmasın.
+                count_match = re.search(
+                    r"Toplam\s+(\d+)\s+sonu[cç]tan\s+(\d+)\s+tanesi\s+g[oö]steriliyor",
+                    response.text or "", re.IGNORECASE,
+                )
+                if count_match:
+                    total_count = int(count_match.group(1))
+                    shown_count = int(count_match.group(2))
+                    if len(parsed) != shown_count or shown_count < total_count:
+                        last_error = RuntimeError(
+                            f"TJK geçmişi eksik: sayfa {shown_count}/{total_count} kayıt bildiriyor, "
+                            f"{len(parsed)} satır ayrıştırıldı. Eksik veri analizde kullanılmadı."
+                        )
+                        continue
                 return parsed
             last_error = RuntimeError("TJK geçmiş tablosu bulundu ancak yarış satırı ayrıştırılamadı")
         except Exception as exc:
@@ -1115,140 +1130,28 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
     return []
 
 
-def _get_tjk_auth_key() -> str:
-    """TJK VHS API anahtarını ortam değişkeni veya Streamlit Secrets'tan alır."""
-    key = str(os.environ.get("TJK_AUTH_KEY") or os.environ.get("TJK_API_AUTH_KEY") or "").strip()
-    if key:
-        return key
-    try:
-        import streamlit as st
-        key = str(st.secrets.get("TJK_AUTH_KEY", "") or st.secrets.get("TJK_API_AUTH_KEY", "")).strip()
-        return key
-    except Exception:
-        return ""
-
-
-def _horse_detail_run_to_history(run: Dict[str, Any]) -> Dict[str, Any]:
-    """getHorseDetail().data.kosular kaydını BİZİM SKOR geçmiş şemasına çevirir."""
-    runway = run.get("runway") if isinstance(run.get("runway"), dict) else {}
-    jockey = run.get("jockey") if isinstance(run.get("jockey"), dict) else {}
-    trainer = run.get("trainer") if isinstance(run.get("trainer"), dict) else {}
-    owner = run.get("owner") if isinstance(run.get("owner"), dict) else {}
-    date_value = str(run.get("date") or "").strip()
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_value):
-        iso_date = date_value
-    elif re.fullmatch(r"\d{2}/\d{2}/\d{4}", date_value):
-        dd, mm, yyyy = date_value.split("/")
-        iso_date = f"{yyyy}-{mm}-{dd}"
-    else:
-        iso_date = date_value
-
-    return {
-        "date": iso_date,
-        "city": run.get("location") or "",
-        "distance": runway.get("distance") or "",
-        "surface": runway.get("name") or runway.get("status") or "",
-        "place": run.get("result") if run.get("result") is not None else "",
-        "time": run.get("grade") or "",
-        "weight": run.get("weight") or "",
-        "jockey": jockey.get("name") or "",
-        "group": run.get("groupName") or run.get("groupShortName") or "",
-        "raceName": run.get("condition") or run.get("groupName") or "",
-        "raceType": run.get("condition") or "",
-        "trainer": trainer.get("name") or "",
-        "owner": owner.get("name") or "",
-        "hp": run.get("handicap") or "",
-        "prize": run.get("earnings") or "",
-        "l20": run.get("last20") or "",
-        "odds": run.get("odds") or "",
-        "equipment": run.get("equipments") or "",
-        "raceNo": run.get("no") or "",
-        "source": "TJK VHS getHorseDetail",
-    }
-
-
-def _direct_tjk_horse_detail(at_id: str, timeout: int = 20) -> Dict[str, Any]:
-    """Resmî VHS servisindeki /at-detay?atkodu=... metodunu çağırır."""
-    auth_key = _get_tjk_auth_key()
-    if not auth_key:
-        raise RuntimeError(
-            "TJK VHS At Detay servisi için TJK_AUTH_KEY eksik. "
-            "Streamlit Cloud > Settings > Secrets bölümüne TJK_AUTH_KEY eklenmeli."
-        )
-
-    url = "https://vhs.tjk.org/vss/data/at-detay"
-    response = _tjk_get(
-        url,
-        timeout=timeout,
-        params={"atkodu": str(at_id)},
-        headers={
-            "X-Auth": auth_key,
-            "Accept": "application/json",
-            "Referer": "https://www.tjk.org/",
-            "Origin": "https://www.tjk.org",
-        },
-    )
-    if response.status_code >= 400:
-        raise RuntimeError(f"TJK VHS at-detay HTTP {response.status_code}")
-
-    try:
-        payload = response.json()
-    except Exception as exc:
-        raise RuntimeError(f"TJK VHS at-detay JSON yanıtı okunamadı: {exc}")
-
-    if not isinstance(payload, dict):
-        raise RuntimeError("TJK VHS at-detay yanıt biçimi geçersiz.")
-    if payload.get("success") is False:
-        msg = payload.get("message") or payload.get("error") or "TJK API success=false döndürdü."
-        raise RuntimeError(str(msg))
-
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    horse = data.get("at") if isinstance(data, dict) else None
-    if not isinstance(horse, dict):
-        raise RuntimeError("TJK VHS yanıtında data.at at detayı bulunamadı.")
-
-    raw_runs = horse.get("kosular") or []
-    if not isinstance(raw_runs, list):
-        raw_runs = []
-    history = [
-        _horse_detail_run_to_history(run)
-        for run in raw_runs
-        if isinstance(run, dict)
-    ]
-
-    # Servisin at detayında verdiği soy ve kimlik bilgileri de aynı yanıtta korunur.
-    pedigree = {
-        "key": horse.get("KEY") or "",
-        "name": horse.get("AD") or "",
-        "age": horse.get("YAS") or "",
-        "gender": horse.get("CINSIYET") or "",
-        "origin": horse.get("IRK") or "",
-        "father": (horse.get("baba") or {}).get("AD", "") if isinstance(horse.get("baba"), dict) else horse.get("baba", ""),
-        "mother": (horse.get("anne") or {}).get("AD", "") if isinstance(horse.get("anne"), dict) else horse.get("anne", ""),
-        "handicap": horse.get("HANDIKAP") or "",
-        "totalEarnings": horse.get("KAZANC") or "",
-    }
-    return {"history": history, "horse": pedigree, "raw": payload}
-
-
 def get_horse_history(at_id: Any, timeout: int = 45) -> Dict[str, Any]:
-    """Öncelikle TJK VHS getHorseDetail servisiyle geçmiş yarışları alır."""
+    """Atın tüm geçmiş koşularını TJK'nın açık AtKosuBilgileri sayfasından alır."""
     if at_id in (None, ""):
-        return {"ok": False, "history": [], "error": "atId yok"}
+        return {"ok": False, "history": [], "historyCount": 0, "error": "atId yok"}
     try:
-        detail = _direct_tjk_horse_detail(str(at_id), timeout=min(timeout, 20))
-        history = detail.get("history") or []
+        history = _direct_tjk_history(str(at_id), timeout=min(timeout, 35))
+        if not history:
+            return {
+                "ok": False, "history": [], "historyCount": 0,
+                "error": "TJK AtKosuBilgileri sayfası açıldı ancak geçmiş koşu satırı bulunamadı.",
+                "historySource": "TJK AtKosuBilgileri (açık sayfa)", "atId": str(at_id),
+            }
         return {
-            "ok": bool(history), "history": history, "historyCount": len(history),
+            "ok": True, "history": history, "historyCount": len(history),
             "earnings": _earnings_from_history(history),
-            "historySource": "TJK VHS API getHorseDetail",
-            "horseDetail": detail.get("horse") or {},
+            "historySource": "TJK AtKosuBilgileri (açık sayfa)",
             "atId": str(at_id),
         }
     except Exception as exc:
         return {
             "ok": False, "history": [], "historyCount": 0,
-            "error": str(exc), "historySource": "TJK VHS API getHorseDetail",
+            "error": str(exc), "historySource": "TJK AtKosuBilgileri (açık sayfa)",
             "atId": str(at_id),
         }
 
