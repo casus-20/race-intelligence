@@ -682,10 +682,12 @@ def load_active_cities(selected_date: date) -> List[str]:
         active = []
     active = [str(city).strip() for city in active if str(city).strip()]
     active = [city for city in ALL_CITIES if city in active]
-    st.session_state["_active_cities_error"] = "" if active else (
-        "TJK günlük yarış listesinde bu tarih için hipodrom bulunamadı "
-        "veya TJK bağlantısı geçici olarak yanıt vermedi."
-    )
+    if active:
+        st.session_state["_active_cities_error"] = ""
+    elif not st.session_state.get("_active_cities_error"):
+        st.session_state["_active_cities_error"] = (
+            "TJK günlük yarış listesi boş döndü; seçilen tarihte program kaydı yok."
+        )
     return active
 
 
