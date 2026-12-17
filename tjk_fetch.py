@@ -25,8 +25,8 @@ CITY_IDS = {
     "İzmir": 2,
     "Adana": 1,
     "Elazığ": 7,
-    "Diyarbakır": 6,
-    "Şanlıurfa": 8,
+    "Diyarbakır": 8,
+    "Şanlıurfa": 6,
     "Antalya": 10,
 }
 
@@ -421,99 +421,96 @@ def _discover_tjk_venues(date_value, timeout=25):
 
 
 def _fetch_tjk_daily(date_value, city, timeout=45):
-    from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
+    """Seçilen tarih/hipodrom programını doğrudan TJK günlük program sayfasından alır."""
+    from urllib.parse import urlencode, urlparse, parse_qs, quote
 
     iso = normalize_date(date_value)
     city = normalize_text(city)
     city_key = _canonical_city_name(city)
     cid = DYNAMIC_CITY_IDS.get(city) or DYNAMIC_CITY_IDS.get(city_key) or CITY_IDS.get(city)
-
     if not cid:
-        _discover_tjk_venues(date_value, timeout=min(timeout, 25))
-        cid = DYNAMIC_CITY_IDS.get(city) or DYNAMIC_CITY_IDS.get(city_key) or CITY_IDS.get(city)
-    if not cid:
-        raise ValueError(f"Bu tarihte TJK programında hipodrom bulunamadı: {city}")
+        raise ValueError(f"Bilinmeyen TJK hipodromu: {city}")
 
     dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
-    discovered_url = DYNAMIC_VENUE_URLS.get(city) or DYNAMIC_VENUE_URLS.get(city_key)
-
-    # Ana günlük program sayfası yalnızca hipodrom keşfi içindir.
-    # Yarış verisi mutlaka seçilen hipodromun Info/Sehir sayfasından alınır.
-    parsed = urlparse(discovered_url) if discovered_url else None
-    path = parsed.path if parsed and "/Info/Sehir/" in parsed.path else "/TR/Kurumsal/Info/Sehir/GunlukYarisProgrami"
-    query = dict(parse_qsl(parsed.query, keep_blank_values=True)) if parsed else {}
-    query.update({
-        "Era": "today" if iso == datetime.now().strftime("%Y-%m-%d") else "",
+    params = {
         "QueryParameter_Tarih": dmy,
         "SehirAdi": city,
         "SehirId": str(cid),
-    })
-    if not query.get("Era"):
-        query.pop("Era", None)
-    url = urlunparse(("https", "www.tjk.org", path, "", urlencode(query), ""))
+    }
+    if iso == datetime.now().strftime("%Y-%m-%d"):
+        params["Era"] = "today"
 
-    try:
-        response = _get_http_session().get(url, timeout=timeout, headers=_tjk_headers())
-        if response.status_code >= 400:
-            raise RuntimeError(f"TJK HTTP {response.status_code}: {url}")
-
-        response_parts = urlparse(response.url)
-        response_params = dict(parse_qsl(response_parts.query, keep_blank_values=True))
-        response_city = response_params.get("SehirAdi") or response_params.get("sehirAdi") or ""
-        response_city_id = response_params.get("SehirId") or response_params.get("sehirId") or ""
-        if "/Info/Sehir/" not in response_parts.path:
-            raise RuntimeError("TJK yanıtı seçilen hipodromun şehir programı sayfası değil.")
-        if response_city and _canonical_city_name(response_city) != city_key:
-            raise RuntimeError(
-                f"TJK yanıt hipodromu uyuşmuyor: istenen {city}, gelen {response_city}."
+    # TJK'nın web arayüzünde kullanılan Page endpoint'i birincil kaynaktır.
+    # Sehir endpoint'i yalnızca alternatif olarak denenir.
+    paths = [
+        "/TR/YarisSever/Info/Page/GunlukYarisProgrami",
+        "/TR/YarisSever/Info/Sehir/GunlukYarisProgrami",
+        "/TR/Kurumsal/Info/Page/GunlukYarisProgrami",
+        "/TR/Kurumsal/Info/Sehir/GunlukYarisProgrami",
+    ]
+    last_error = None
+    for path in paths:
+        url = f"{TJK_BASE}{path}?{urlencode(params)}"
+        try:
+            response = _get_http_session().get(
+                url, timeout=timeout, headers=_tjk_headers()
             )
-        if response_city_id and str(response_city_id) != str(cid):
-            raise RuntimeError(
-                f"TJK şehir kimliği uyuşmuyor: istenen {cid}, gelen {response_city_id}."
+            if response.status_code >= 400:
+                last_error = f"TJK HTTP {response.status_code}: {response.url}"
+                continue
+
+            final_url = urlparse(response.url)
+            final_params = parse_qs(final_url.query)
+            returned_city = (
+                (final_params.get("SehirAdi") or final_params.get("sehirAdi") or [""])[0]
             )
-        if not response_city and not response_city_id:
-            raise RuntimeError("TJK yanıt URL'sinde seçilen hipodrom kimliği doğrulanamadı.")
-
-        page_text = _html_text(response.text or "")
-        date_tokens = re.findall(r"\b\d{1,2}[./]\d{1,2}[./]20\d{2}\b", page_text)
-        page_dates = set()
-        for token in date_tokens:
-            try:
-                page_dates.add(normalize_date(token.replace(".", "/")))
-            except Exception:
-                pass
-        if iso not in page_dates:
-            raise RuntimeError(
-                f"TJK yanıtında seçilen tarih doğrulanamadı ({dmy}); "
-                f"sayfada bulunan tarihler: {', '.join(sorted(page_dates)) or 'yok'}. "
-                "Yanlış tarih verisi engellendi."
+            returned_city_id = (
+                (final_params.get("SehirId") or final_params.get("sehirId") or [""])[0]
             )
+            if returned_city and _canonical_city_name(returned_city) != city_key:
+                last_error = f"TJK farklı hipodrom döndürdü: {returned_city}"
+                continue
+            if returned_city_id and str(returned_city_id) != str(cid):
+                last_error = f"TJK şehir kimliği uyuşmuyor: {returned_city_id}"
+                continue
 
-        races = _parse_tjk_daily(response.text)
-        if not races:
-            raise RuntimeError(
-                f"TJK {city} hipodromu için {dmy} tarihinde koşu tablosu ayrıştırılamadı: {url}"
-            )
+            page_text = _html_text(response.text or "")
+            date_tokens = re.findall(r"\b\d{1,2}[./]\d{1,2}[./]20\d{2}\b", page_text)
+            page_dates = set()
+            for token in date_tokens:
+                try:
+                    page_dates.add(normalize_date(token.replace(".", "/")))
+                except Exception:
+                    pass
+            if page_dates and iso not in page_dates:
+                last_error = (
+                    f"TJK yanıtında {dmy} tarihi bulunamadı; sayfadaki tarihler: "
+                    + ", ".join(sorted(page_dates))
+                )
+                continue
 
-        races.sort(key=lambda item: int(item.get("no") or 999))
-        race_numbers = [int(item.get("no") or 0) for item in races]
-        if len(race_numbers) != len(set(race_numbers)):
-            raise RuntimeError("TJK yanıtında aynı koşu birden fazla kez bulundu; karışık veri engellendi.")
+            races = _parse_tjk_daily(response.text)
+            if not races:
+                last_error = f"TJK {city} için {dmy} tarihinde koşu tablosu bulunamadı: {response.url}"
+                continue
 
-        count = sum(len(item.get("horses", [])) for item in races)
-        return {
-            "ok": True,
-            "source": "TJK Günlük Yarış Programı (doğrudan)",
-            "date": iso,
-            "city": city,
-            "status": response.status_code,
-            "sourceUrl": response.url,
-            "raceCount": len(races),
-            "horseCount": count,
-            "races": races,
-        }
-    except requests.RequestException as exc:
-        raise RuntimeError(f"TJK bağlantı hatası ({city}, {dmy}): {exc}") from exc
+            races.sort(key=lambda item: int(item.get("no") or 999))
+            count = sum(len(item.get("horses", [])) for item in races)
+            return {
+                "ok": True,
+                "source": "TJK Günlük Yarış Programı (doğrudan)",
+                "date": iso,
+                "city": city,
+                "status": response.status_code,
+                "sourceUrl": response.url,
+                "raceCount": len(races),
+                "horseCount": count,
+                "races": races,
+            }
+        except requests.RequestException as exc:
+            last_error = f"TJK bağlantı hatası ({city}, {dmy}): {exc}"
+
+    raise RuntimeError(last_error or f"TJK {city} için {dmy} programı alınamadı.")
 
 
 def fetch_TJK(date_value: Any, city: str, timeout: int = 45) -> Dict[str, Any]:
@@ -983,44 +980,29 @@ def _TJK_result_matches_target(data: Dict[str, Any], target_date: str, requested
 
 
 def get_active_cities(date_value: Any) -> List[str]:
-    """TJK günlük programındaki gerçek hipodrom bağlantılarını döndürür.
-
-    Günlük program ana sayfasındaki şehir bağlantıları zaten TJK'nın o tarih
-    için yayımladığı programları temsil eder. Önceki sürüm bu bağlantıları
-    bulduktan sonra aynı anda 10 ayrı şehir sayfasına tekrar istek gönderiyor;
-    TJK tarafındaki eşzamanlı istek/oturum sınırlamaları yüzünden tüm kontroller
-    başarısız olabiliyor ve ekranda hatalı biçimde hiç hipodrom yok deniyordu.
-    Bu nedenle keşfedilen resmi program bağlantıları doğrudan kullanılır.
-    Keşif sayfası bağlantı vermezse bilinen yerli hipodromlar tek tek kontrol
-    edilir; paralel istek gönderilmez.
-    """
+    """Seçilen tarihte gerçekten programı bulunan yerli hipodromları TJK'dan bulur."""
     target = normalize_date(date_value)
-
-    # 1) Resmi günlük program ana sayfasındaki şehir linkleri birincil kaynaktır.
-    discovered = _discover_tjk_venues(target, timeout=25) or []
     active = []
+    # Önce resmi günlük program sayfasındaki bağlantıları dene.
+    try:
+        discovered = _discover_tjk_venues(target, timeout=25) or []
+    except Exception:
+        discovered = []
+
+    # Keşfedilen şehirler ve bilinen merkezler birleştirilir; her şehir bir kez sorgulanır.
+    candidates = []
     seen = set()
-    for city in discovered:
+    for city in list(discovered) + list(CITY_IDS.keys()):
         canonical = _canonical_city_name(city)
         key = _fold_tr(canonical)
-        if canonical and key not in seen:
+        if canonical and key not in seen and canonical in CITY_IDS:
             seen.add(key)
-            active.append(canonical)
+            candidates.append(canonical)
 
-    # TJK ana sayfası program linklerini verdiğinde bunlar doğrudan kullanılır.
-    # Her linkin href bilgisi DYNAMIC_VENUE_URLS içinde tutulur; seçilen şehir
-    # seçildiğinde get_program aynı resmi şehir URL'sinden atları çeker.
-    if active:
-        return active
-
-    # 2) Ana sayfa linkleri boşsa yerli merkezleri sırayla sorgula.
-    # Altı/on eşzamanlı istek TJK'nın geçici engellemesine yol açabildiğinden
-    # ThreadPoolExecutor kullanılmıyor.
-    for city in CITY_IDS:
+    for city in candidates:
         try:
-            data = _fetch_tjk_daily(target, city, timeout=35)
-            races = data.get("races") if isinstance(data, dict) else None
-            if isinstance(races, list) and races:
+            data = _fetch_tjk_daily(target, city, timeout=30)
+            if isinstance(data, dict) and data.get("races"):
                 active.append(city)
         except Exception:
             continue
