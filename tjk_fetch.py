@@ -359,12 +359,11 @@ def _discover_tjk_venues(date_value, timeout=25):
     dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
     # TJK'nın şehir sekmeleri artık Info/Data endpoint'inde sunuluyor.
     # Info/Page ana görünüm; şehir linklerinin kaynağı değildir.
-    main_url = f"{TJK_BASE}/TR/Kurumsal/Info/Page/GunlukYarisProgrami"
+    main_url = f"{TJK_BASE}/TR/YarisSever/Info/Data/GunlukYarisProgrami"
     era = "&Era=today" if iso == datetime.now().strftime("%Y-%m-%d") else ""
-    urls = [
-        main_url + "?QueryParameter_Tarih=" + quote(dmy) + era,
-        f"{TJK_BASE}/TR/Kurumsal/Info/Page/GunlukYarisProgrami?QueryParameter_Tarih=" + quote(dmy) + era,
-    ]
+    # TJK'nın gerçek hipodrom sekmeleri bu Data endpoint'inde listelenir.
+    # Aynı URL'yi iki kez çağırmak 429 sınırını gereksiz yere tetikleyebilir.
+    urls = [main_url + "?QueryParameter_Tarih=" + quote(dmy) + era]
     found = {}
     errors = []
 
@@ -459,10 +458,10 @@ def _fetch_tjk_daily(date_value, city, timeout=45):
     # TJK'nın web arayüzünde kullanılan Page endpoint'i birincil kaynaktır.
     # Sehir endpoint'i yalnızca alternatif olarak denenir.
     paths = [
-        # TJK şehir sekmelerinin gerçek hedefi: seçili hipodrom sayfası.
-        "/TR/Kurumsal/Info/Sehir/GunlukYarisProgrami",
-        # Bazı sürümlerde Page endpoint'i şehir parametrelerini de kabul ediyor.
-        "/TR/Kurumsal/Info/Page/GunlukYarisProgrami",
+        # TJK Data sayfasındaki gerçek şehir sekmesi hedefi.
+        "/TR/YarisSever/Info/Sehir/GunlukYarisProgrami",
+        # Aynı bölümdeki Page görünümü yedek.
+        "/TR/YarisSever/Info/Page/GunlukYarisProgrami",
     ]
     last_error = None
     for path in paths:
@@ -1006,38 +1005,24 @@ def _TJK_result_matches_target(data: Dict[str, Any], target_date: str, requested
 
 
 def get_active_cities(date_value: Any) -> List[str]:
-    """Seçilen tarihte gerçekten programı bulunan yerli hipodromları TJK'dan bulur."""
+    """Hipodromları TJK resmi Data sekmesinden keşfeder; gereksiz şehir sorgusu üretmez."""
     target = normalize_date(date_value)
-    active = []
     _TJK_LOG.warning("[TJK_CITIES] start target_date=%s", target)
     try:
         discovered = _discover_tjk_venues(target, timeout=25) or []
     except Exception as exc:
-        discovered = []
         _TJK_LOG.exception("[TJK_CITIES] venue discovery failed: %s", exc)
+        return []
 
-    candidates = []
-    seen = set()
-    for city in list(discovered) + list(CITY_IDS.keys()):
+    # Data sayfasındaki sekmeler seçilen tarihin hipodromlarını listeler.
+    # Her şehir için tekrar HTTP isteği atmak yerine bu listeyi kullan.
+    active, seen = [], set()
+    for city in discovered:
         canonical = _canonical_city_name(city)
         key = _fold_tr(canonical)
-        if canonical and key not in seen and canonical in CITY_IDS:
+        if canonical in CITY_IDS and key not in seen:
             seen.add(key)
-            candidates.append(canonical)
-
-    _TJK_LOG.warning("[TJK_CITIES] discovered=%s candidates=%s", discovered, candidates)
-    for city in candidates:
-        try:
-            data = _fetch_tjk_daily(target, city, timeout=30)
-            if isinstance(data, dict) and data.get("races"):
-                active.append(city)
-                _TJK_LOG.warning("[TJK_CITIES] ACTIVE city=%s races=%s horses=%s",
-                                 city, data.get("raceCount"), data.get("horseCount"))
-            else:
-                _TJK_LOG.warning("[TJK_CITIES] EMPTY city=%s result=%r", city, data)
-        except Exception as exc:
-            _TJK_LOG.error("[TJK_CITIES] city_failed city=%s reason=%s", city, exc)
-
+            active.append(canonical)
     _TJK_LOG.warning("[TJK_CITIES] finished target_date=%s active=%s", target, active)
     return active
 
