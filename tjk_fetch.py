@@ -23,12 +23,12 @@ TJK_BASE = "https://www.tjk.org"
 # Tüm TJK kaynakları (program, geçmiş, galop) aynı requests.Session ile çağrılır.
 # Program JSON'u ebayi.tjk.org, geçmiş/galop HTML sayfaları www.tjk.org üzerindedir.
 _HTTP_SESSION = requests.Session()
+# Kullanıcının verdiği tarayıcı/AJAX başlıkları tüm TJK isteklerinde ortaktır.
 _HTTP_SESSION.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,text/plain,*/*;q=0.8",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/javascript, */*; q=0.01",
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Connection": "keep-alive",
-    "Upgrade-Insecure-Requests": "1",
+    "Referer": "https://tjk.org",
 })
 _HTTP_LOCK = threading.RLock()
 _WARMED_HOSTS = set()
@@ -114,20 +114,26 @@ def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
             if host not in _WARMED_HOSTS:
                 try:
                     _HTTP_SESSION.get(
-                        "https://www.tjk.org/", timeout=min(timeout, 15),
+                        "https://tjk.org", timeout=min(timeout, 15),
                         headers={
                             "User-Agent": _HTTP_SESSION.headers.get("User-Agent", ""),
-                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+                            "Accept": _HTTP_SESSION.headers.get("Accept", ""),
+                            "Accept-Language": _HTTP_SESSION.headers.get("Accept-Language", ""),
+                            "Referer": "https://tjk.org",
                         },
                     )
                 except requests.RequestException:
                     pass
                 _WARMED_HOSTS.add(host)
-    request_headers.setdefault("User-Agent", _HTTP_SESSION.headers.get("User-Agent", ""))
+    request_headers["User-Agent"] = _HTTP_SESSION.headers.get("User-Agent", "")
     request_headers.setdefault("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7")
-    if host == "www.tjk.org":
-        request_headers.setdefault("Referer", "https://www.tjk.org/")
+    if host in ("www.tjk.org", "tjk.org"):
+        request_headers["Referer"] = "https://tjk.org"
+    # Çağrı noktalarından gelen eski HTML Accept başlıklarını da ortak
+    # oturumdaki kullanıcının belirttiği AJAX başlığıyla tutarlı hale getir.
+    request_headers["Accept"] = _HTTP_SESSION.headers.get(
+        "Accept", "application/json, text/javascript, */*; q=0.01"
+    )
     response = _HTTP_SESSION.get(url, timeout=timeout, headers=request_headers, **kwargs)
     if response.status_code == 429:
         retry_after = response.headers.get("Retry-After", "")
