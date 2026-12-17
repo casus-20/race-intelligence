@@ -240,7 +240,7 @@ def _join_origin_fields(horse: Dict[str, Any]) -> str:
     sire = _first_anycase(horse, "BABAADI", "BABA_ADI", "BABA", "SIRE", "FATHER", "SIRENAME", default="")
     dam = _first_anycase(horse, "ANNEADI", "ANNE_ADI", "ANNE", "DAM", "MOTHER", "DAMNAME", default="")
     damsire = _first_anycase(
-        horse, "ANNEBABASI", "ANNE_BABASI", "ANNEBABASIADI", "ANNE_BABASI_ADI",
+        horse, "ANNEBABA", "ANNE_BABASI", "ANNEBABASI", "ANNEBABASIADI", "ANNE_BABASI_ADI",
         "DAMSIRe", "DAMSIRE", "BROODMARE_SIRE", "MOTHERSIRE", default=""
     )
     sire, dam, damsire = map(normalize_text, (sire, dam, damsire))
@@ -342,8 +342,13 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     h = dict(horse)
     # TJK günlük JSON alanları farklı sürümlerde farklı büyük/küçük harfle gelebilir.
     # At kimliği için program numarası kesinlikle kullanılmaz.
-    at_id = _first_anycase(h, "ATID", "AT_ID", "ATKOD", "HORSEID", "HORSE_ID", "KOD", "ID", default="")
-    h["atId"] = str(at_id) if at_id not in (None, "") else ""
+    # TJK full/{KEY}.json şemasında:
+    #   KOD = sayısal AtId (ör. 101388)
+    #   KEY = 32 karakterli program kayıt anahtarı; AtId DEĞİLDİR.
+    # Bu nedenle KOD önceliklidir, KEY kesinlikle AtId olarak kullanılmaz.
+    at_id = _first_anycase(h, "KOD", "ATID", "AT_ID", "ATKOD", "HORSEID", "HORSE_ID", "ID", default="")
+    h["atId"] = str(at_id).strip() if at_id not in (None, "") else ""
+    h["at_id"] = h["atId"]
     h["name"] = _first_anycase(h, "AD", "ATADI", "AT_ADI", "AtAdi", "NAME", "HORSE", "HORSE_NAME", default="")
     h["no"] = _first_anycase(h, "NO", "S", "NUMARA", "NUMBER", "HORSE_NO", default="")
     h["age"] = _first_anycase(h, "YAS", "YAŞ", "AGE", default="")
@@ -373,9 +378,17 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
         h["origin"] = origin
         h["orijin"] = origin
         h["baba_anne"] = origin
-    h["sire"] = _first_anycase(h, "BABAADI", "BABA_ADI", "BABA", "SIRE", default="")
-    h["dam"] = _first_anycase(h, "ANNEADI", "ANNE_ADI", "ANNE", "DAM", default="")
-    h["dam_sire"] = _first_anycase(h, "ANNEBABASI", "ANNE_BABASI", "ANNEBABASIADI", "DAMSIRE", default="")
+    h["sire"] = _first_anycase(h, "BABA", "BABAADI", "BABA_ADI", "SIRE", default="")
+    h["dam"] = _first_anycase(h, "ANNE", "ANNEADI", "ANNE_ADI", "DAM", default="")
+    h["dam_sire"] = _first_anycase(h, "ANNEBABA", "ANNEBABASI", "ANNE_BABASI", "ANNEBABASIADI", "DAMSIRE", default="")
+    # TJK SON6 / SON6_ARR günlük program verisinde hazırdır.
+    son6_arr = _first_anycase(h, "SON6_ARR", "SON6ARR", default=[])
+    if isinstance(son6_arr, list) and son6_arr:
+        vals = [normalize_text(x.get("text", "")) for x in son6_arr if isinstance(x, dict)]
+        vals = [x for x in vals if x]
+        if vals:
+            h["last6"] = "".join(vals)
+            h["form"] = h["last6"]
     return h
 
 
@@ -626,6 +639,8 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
         or result.get("horse_id")
         or result.get("horseKey")
         or result.get("horse_key")
+        or result.get("KOD")
+        or result.get("kod")
         or result.get("id")
         or result.get("Id")
         or ""
