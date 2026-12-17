@@ -1227,6 +1227,7 @@ def enrich_race_horses(
             item.get("atId") or item.get("at_id") or
             item.get("horseId") or item.get("horse_id") or
             item.get("horseKey") or item.get("horse_key") or
+            item.get("KOD") or item.get("kod") or
             item.get("id") or item.get("Id") or ""
         )
         name = get_horse_name(item)
@@ -4234,6 +4235,13 @@ else:
             )
 
         try:
+            # TJK full JSON'da KOD doğrudan atın sayısal AtId'sidir.
+            # Eski/uyumsuz fetch.py kullanan dağıtımlarda da kimliği kaybetme.
+            horses = [
+                {**h, "atId": str(h.get("atId") or h.get("at_id") or h.get("KOD") or h.get("kod") or "").strip()}
+                if isinstance(h, dict) else h
+                for h in horses
+            ]
             horses = enrich_race_horses(
                 horses,
                 target_date=selected_date,
