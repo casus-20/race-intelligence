@@ -83,56 +83,24 @@ def _save_at_data_cache(kind: str, at_id: Any, data: Any) -> None:
 
 
 def _cooldown_remaining() -> int:
-    global _COOLDOWN_UNTIL
-    persisted = _read_json_file(_cooldown_file())
-    if isinstance(persisted, dict):
-        try:
-            _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, float(persisted.get("until", 0)))
-        except Exception:
-            pass
-    return max(0, int(_COOLDOWN_UNTIL - _time.time()))
+    """Yerel bekleme uygulanmaz; her çağrıda TJK'ya doğrudan istek gönderilir."""
+    return 0
 
 
-def _start_cooldown(response=None, default=900):
-    global _COOLDOWN_UNTIL, _429_STREAK
-    wait = default
-    if response is not None:
-        raw = str(response.headers.get("Retry-After", "")).strip()
-        if raw.isdigit():
-            wait = int(raw)
-        elif raw:
-            try:
-                dt = parsedate_to_datetime(raw)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                wait = max(60, int((dt - datetime.now(timezone.utc)).total_seconds()))
-            except Exception:
-                pass
-    _429_STREAK = min(_429_STREAK + 1, 5)
-    wait = max(wait, min(900 * (2 ** (_429_STREAK - 1)), 3600))
-    _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, _time.time() + min(wait, 3600))
-    _write_json_file(_cooldown_file(), {"until": _COOLDOWN_UNTIL, "streak": _429_STREAK})
+def _start_cooldown(response=None, default=0):
+    """Geriye dönük uyumluluk: yerel cooldown kaydı oluşturulmaz."""
+    return None
 
 
 def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
-    """Doğrudan TJK HTTP çağrısı; istekleri seri yürütür ve 429'da durur."""
-    global _LAST_HTTP_AT
-    with _HTTP_LOCK:
-        remaining = _cooldown_remaining()
-        if remaining:
-            raise RuntimeError(f"TJK erişim beklemesinde; yaklaşık {remaining // 60 + 1} dakika sonra tekrar deneyin.")
-        gap = _MIN_REQUEST_GAP - (_time.monotonic() - _LAST_HTTP_AT)
-        if gap > 0:
-            _time.sleep(gap)
-        response = _HTTP_SESSION.get(url, timeout=timeout, headers=headers, **kwargs)
-        _LAST_HTTP_AT = _time.monotonic()
-        if response.status_code == 429:
-            _start_cooldown(response)
-            raise RuntimeError(f"TJK HTTP 429: istekler durduruldu; yaklaşık {_cooldown_remaining() // 60 + 1} dakika beklenmeli.")
-        if response.status_code == 403:
-            _start_cooldown(response, default=300)
-            raise RuntimeError("TJK HTTP 403: erişim geçici olarak sınırlandı.")
-        return response
+    """TJK'ya doğrudan HTTP çağrısı; yerel bekleme veya cooldown uygulanmaz."""
+    response = _HTTP_SESSION.get(url, timeout=timeout, headers=headers, **kwargs)
+    if response.status_code == 429:
+        raise RuntimeError("TJK HTTP 429 döndürdü: TJK isteği sunucu tarafında reddetti.")
+    if response.status_code == 403:
+        raise RuntimeError("TJK HTTP 403 döndürdü: TJK erişim isteğini reddetti.")
+    response.raise_for_status()
+    return response
 
 
 def _get_http_session() -> requests.Session:
@@ -1204,8 +1172,6 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
             last_error = RuntimeError("TJK geçmiş tablosu bulundu ancak yarış satırı ayrıştırılamadı")
         except Exception as exc:
             last_error = exc
-            if _cooldown_remaining():
-                break
 
     if last_error:
         raise last_error
@@ -1361,8 +1327,6 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
             last_error = RuntimeError("TJK idman sayfası açıldı ancak tarihli ve dereceli galop satırı ayrıştırılamadı.")
         except Exception as exc:
             last_error = exc
-            if _cooldown_remaining():
-                break
     return {"ok": False, "workouts": [], "error": str(last_error or "TJK galop verisi bulunamadı.")}
 
 
@@ -1374,13 +1338,8 @@ def get_horse_enrichment(
     """At geçmişi ve galoplarını doğrudan TJK'dan, seri ve ortak limit kontrolüyle alır."""
     # Aynı at için iki eşzamanlı TJK isteği üretme; 429 riskini azalt.
     history_data = get_horse_history(at_id, timeout=timeout)
-    # İlk kaynak 429 verdiyse ikinci kaynağa da istek atma; mevcut galop önbelleği varsa onu kullan.
-    if _cooldown_remaining():
-        workout_data = _load_at_data_cache("workouts", at_id) or {
-            "ok": False, "workouts": [], "error": "TJK ortak bekleme süresinde; yeni istek gönderilmedi."
-        }
-    else:
-        workout_data = get_horse_workouts(horse, at_id=at_id, timeout=timeout)
+    # Geçmiş ve galop kaynakları birbirinden bağımsız olarak doğrudan sorgulanır.
+    workout_data = get_horse_workouts(horse, at_id=at_id, timeout=timeout)
     history = history_data.get("history", []) if isinstance(history_data, dict) else []
     workouts = workout_data.get("workouts", []) if isinstance(workout_data, dict) else []
     history = history if isinstance(history, list) else []
