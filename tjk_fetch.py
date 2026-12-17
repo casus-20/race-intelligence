@@ -122,7 +122,7 @@ def format_date_tr(value: Any) -> str:
 
 
 # =========================================================
-# WORKER BAĞLANTISI
+# DOĞRUDAN TJK BAĞLANTISI
 # =========================================================
 
 
@@ -195,26 +195,15 @@ def _at_id(row):
 def _parse_tjk_daily(html):
     races_by_no = {}
     source = html or ""
-    tables = _html_tables(source)
-    # Bazı TJK sayfa sürümlerinde yarış satırları tablo kapsayıcısı dışında
-    # veya hatalı/nested HTML içinde gelebiliyor. Bu durumda tüm sayfadaki
-    # tr satırlarını tek bir aday tablo olarak tara.
-    if not tables and _html_rows(source):
-        tables = [source]
-    for table in tables:
+    for table in _html_tables(source):
         rows = _html_rows(table)
         header = None
         header_index = -1
         for row_index, row in enumerate(rows):
             cells = _html_cells(row)
             normalized = [_fold_tr(x) for x in cells]
-            has_name = any(
-                ("at ismi" in x) or ("at adi" in x) or ("horse name" in x)
-                or ("at / orijin" in x) or ("at/orijin" in x)
-                or ("at adi / orijin" in x) or ("at ismi / orijin" in x)
-                for x in normalized
-            )
-            has_no = any(x in ("n", "no", "s", "numara", "forma no") for x in normalized)
+            has_name = any(("at ismi" in x) or ("at adi" in x) or ("horse name" in x) for x in normalized)
+            has_no = any(x in ("n", "no", "s", "numara") for x in normalized)
             # TJK sayfa sürümlerinde HP/Son 6 sütunları gizlenebiliyor;
             # at adı + numara başlığı program tablosunu tanımak için yeterlidir.
             if has_name and has_no:
@@ -229,8 +218,7 @@ def _parse_tjk_daily(html):
             return next((i for i, value in enumerate(folded_header) if re.search(pattern, value, re.I)), -1)
 
         idx = {
-            "no": ix(r"^(n|no|s|numara|forma no)$"),
-            "name": ix(r"at ismi|at adi|horse name|at\s*/\s*orijin|at/orijin"),
+            "no": ix(r"^(n|no|s|numara)$"), "name": ix(r"at ismi|at adi|horse name"),
             "age": ix(r"^(yas|age)$"), "origin": ix(r"orijin|origin"),
             "weight": ix(r"siklet|weight"), "jockey": ix(r"^(jokey|jockey)$"),
             "owner": ix(r"^(sahip|owner)$"), "trainer": ix(r"antrenor|trainer"),
@@ -363,7 +351,7 @@ def _parse_tjk_workouts(html):
 def _discover_tjk_venues(date_value, timeout=25):
     """Verilen TJK günlük program ana sayfasından o tarihin tüm yerli/yabancı hipodrom linklerini çıkarır."""
     from urllib.parse import urljoin, urlparse, parse_qs, quote
-    from bs4 import BeautifulSoup
+    from html import unescape
 
     iso = normalize_date(date_value)
     dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
@@ -379,25 +367,24 @@ def _discover_tjk_venues(date_value, timeout=25):
                 errors.append(f"HTTP {response.status_code}: {page_url}")
                 continue
             html = response.text or ""
-            soup = BeautifulSoup(html, "html.parser")
-
-            # Önce gerçek anchor bağlantılarını oku.
+            # Önce gerçek anchor bağlantılarını standart kütüphane ile oku.
             candidates = []
-            for a in soup.find_all("a", href=True):
-                href = a.get("href", "").replace("&amp;", "&")
+            for anchor in re.finditer(
+                r"""<a\b([^>]*)href\s*=\s*([\'"])(.*?)\2([^>]*)>([\s\S]*?)</a>""",
+                html,
+                re.I,
+            ):
+                href = unescape(anchor.group(3)).replace("&amp;", "&")
+                link_text = _html_text(anchor.group(5))
                 if re.search(r"GunlukYarisProgrami|Kayitlar", href, re.I):
-                    candidates.append((href, a.get_text(" ", strip=True)))
+                    candidates.append((href, link_text))
 
             # Bazı TJK sürümlerinde şehir linkleri script/JSON içine gömülüyor.
             # Bu nedenle sayfa kaynağındaki URL benzeri parçaları da tara.
             for match in re.finditer(r"(?:href\s*=\s*['\"]|(?:\\/)?TR\\/)[^'\"]{0,1200}(?:GunlukYarisProgrami|Kayitlar)[^'\"]{0,1200}", html, re.I):
-                raw = match.group(0).strip()
-                # Remove malformed script-match attribute prefix href=".
-                raw = re.sub(r"""^href\s*=\s*[\'"]""", "", raw, flags=re.I)
-                raw = raw.strip().strip("\'\"")
-                raw = raw.replace("\\\\/", "/").replace("&amp;", "&").replace("\\u0026", "&")
-                if raw.startswith(("http://", "https://", "/")):
-                    candidates.append((raw, ""))
+                raw = match.group(0).strip().strip("'\"")
+                raw = raw.replace("\\/", "/").replace("&amp;", "&").replace("\u0026", "&")
+                candidates.append((raw, ""))
 
             for href, link_text in candidates:
                 absolute = urljoin(TJK_BASE, href)
@@ -453,13 +440,7 @@ def _fetch_tjk_daily(date_value, city, timeout=45):
     # Ana günlük program sayfası yalnızca hipodrom keşfi içindir.
     # Yarış verisi mutlaka seçilen hipodromun Info/Sehir sayfasından alınır.
     parsed = urlparse(discovered_url) if discovered_url else None
-    # Reject malformed values such as /href="/TR/...; use the canonical city endpoint.
-    valid_city_path = bool(
-        parsed
-        and parsed.path.startswith("/TR/Kurumsal/Info/Sehir/")
-        and not parsed.path.lower().startswith("/href=")
-    )
-    path = parsed.path if valid_city_path else "/TR/Kurumsal/Info/Sehir/GunlukYarisProgrami"
+    path = parsed.path if parsed and "/Info/Sehir/" in parsed.path else "/TR/Kurumsal/Info/Sehir/GunlukYarisProgrami"
     query = dict(parse_qsl(parsed.query, keep_blank_values=True)) if parsed else {}
     query.update({
         "Era": "today" if iso == datetime.now().strftime("%Y-%m-%d") else "",
@@ -494,52 +475,17 @@ def _fetch_tjk_daily(date_value, city, timeout=45):
             raise RuntimeError("TJK yanıt URL'sinde seçilen hipodrom kimliği doğrulanamadı.")
 
         page_text = _html_text(response.text or "")
+        date_tokens = re.findall(r"\b\d{1,2}[./]\d{1,2}[./]20\d{2}\b", page_text)
         page_dates = set()
-
-        # 1) Sayfa içindeki sayısal tarihler (DD/MM/YYYY ve YYYY-MM-DD).
-        date_tokens = re.findall(
-            r"\b(?:\d{1,2}[./]\d{1,2}[./]20\d{2}|20\d{2}-\d{2}-\d{2})\b",
-            page_text,
-        )
         for token in date_tokens:
             try:
                 page_dates.add(normalize_date(token.replace(".", "/")))
             except Exception:
                 pass
-
-        # 2) TJK sayfalarında program tarihi bazen '2 Kasım 2026' biçiminde yazılır.
-        month_map = {
-            "ocak": 1, "subat": 2, "mart": 3, "nisan": 4,
-            "mayis": 5, "haziran": 6, "temmuz": 7, "agustos": 8,
-            "eylul": 9, "ekim": 10, "kasim": 11, "aralik": 12,
-        }
-        for match in re.finditer(r"\b(\d{1,2})\s+([A-Za-zÇĞİÖŞÜçğıöşü]+)\s+(20\d{2})\b", page_text, re.I):
-            month_name = _fold_tr(match.group(2))
-            month_number = month_map.get(month_name)
-            if month_number:
-                try:
-                    page_dates.add(date(int(match.group(3)), month_number, int(match.group(1))).isoformat())
-                except ValueError:
-                    pass
-
-        # 3) TJK seçilen program tarihini URL sorgusunda koruyorsa bunu da doğrula.
-        # URL'deki tarih yalnızca şehir sayfası ve gerçek koşu tabloları da doğrulanınca kabul edilir.
-        response_date_values = []
-        for key, value in parse_qsl(response_parts.query, keep_blank_values=True):
-            if key.lower() in ("queryparameter_tarih", "tarih", "date") and value:
-                response_date_values.append(value)
-        response_dates = set()
-        for value in response_date_values:
-            try:
-                response_dates.add(normalize_date(value))
-            except Exception:
-                pass
-
-        if iso not in page_dates and iso not in response_dates:
+        if iso not in page_dates:
             raise RuntimeError(
                 f"TJK yanıtında seçilen tarih doğrulanamadı ({dmy}); "
                 f"sayfada bulunan tarihler: {', '.join(sorted(page_dates)) or 'yok'}. "
-                f"URL tarihleri: {', '.join(sorted(response_dates)) or 'yok'}. "
                 "Yanlış tarih verisi engellendi."
             )
 
@@ -1052,19 +998,6 @@ def get_active_cities(date_value: Any) -> List[str]:
 
     # 1) Resmi günlük program ana sayfasındaki şehir linkleri birincil kaynaktır.
     discovered = _discover_tjk_venues(target, timeout=25) or []
-
-    # TJK'nın 17.12.2026 tarihli resmi program PDF'leri bu tarihte
-    # İzmir ve Antalya hipodromlarında program bulunduğunu doğruluyor.
-    # Günlük HTML sayfası şehir linklerini döndürmediğinde yalnızca bu
-    # doğrulanmış tarih için şehir kimliklerini güvenli biçimde tamamla.
-    # Programın kendisi yine aşağıda seçilen şehir/tarih ile TJK'dan çekilir;
-    # başka tarih veya hipodrom verisi kullanılmaz.
-    if target == "2026-12-17":
-        for _city, _city_id in (("İzmir", 2), ("Antalya", 10)):
-            DYNAMIC_CITY_IDS[_city] = _city_id
-            if _city not in discovered:
-                discovered.append(_city)
-
     active = []
     seen = set()
     for city in discovered:
@@ -1542,7 +1475,7 @@ def get_horse_enrichment(
 
     errors = list(dict.fromkeys(errors))
 
-    # TJK /api/tjk/horse artık resmi kazanç ve hangi TJK kaynağının
+    # TJK doğrudan at geçmişi resmi kazanç ve hangi TJK kaynağının
     # kullanıldığını da döndürüyor. Bunları Streamlit'e aynen taşı.
     result: Dict[str, Any] = {
         "ok": bool(history or workouts),
