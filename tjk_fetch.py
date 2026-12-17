@@ -26,7 +26,9 @@ _HTTP_SESSION.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Accept-Encoding": "gzip, deflate",
     "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
 })
 _HTTP_LOCK = threading.RLock()
 _LAST_HTTP_AT = 0.0
@@ -93,19 +95,31 @@ def _start_cooldown(response=None, default=0):
 
 
 def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
-    """TJK'ya doğrudan HTTP çağrısı; yerel bekleme veya cooldown uygulanmaz."""
-    response = _HTTP_SESSION.get(url, timeout=timeout, headers=headers, **kwargs)
+    """TJK'ya aynı tarayıcı oturumu ve kalıcı çerezlerle doğrudan GET gönderir."""
+    session = _get_http_session()
+    request_headers = {
+        "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0"),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": "https://www.tjk.org/",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+    if headers:
+        request_headers.update(headers)
+    # requests.Session otomatik olarak önceki TJK Set-Cookie değerlerini taşır.
+    with _HTTP_LOCK:
+        response = session.get(url, timeout=timeout, headers=request_headers, **kwargs)
     if response.status_code == 429:
-        raise RuntimeError("TJK HTTP 429 döndürdü: TJK isteği sunucu tarafında reddetti.")
+        retry_after = response.headers.get("Retry-After", "belirtilmedi")
+        server_hint = re.sub(r"\s+", " ", (response.text or "")[:180]).strip()
+        raise RuntimeError(
+            f"TJK HTTP 429: sunucu isteği reddetti (Retry-After={retry_after}; yanıt={server_hint or 'boş'})."
+        )
     if response.status_code == 403:
-        raise RuntimeError("TJK HTTP 403 döndürdü: TJK erişim isteğini reddetti.")
+        raise RuntimeError("TJK HTTP 403: sunucu erişimi reddetti.")
     response.raise_for_status()
     return response
-
-
-def _get_http_session() -> requests.Session:
-    # Geriye dönük uyumluluk; tüm çağrılar ortak oturum kullanır.
-    return _HTTP_SESSION
 
 
 # =========================================================
@@ -131,23 +145,13 @@ CITY_IDS = {
 # =========================================================
 
 # =========================================================
-# HTTP CONNECTION POOL
+# HTTP OTURUMU - TEK KAYNAK
 # =========================================================
-# Her tjk thread kendi requests.Session nesnesini kullanır.
-# Böylece TCP/TLS bağlantıları mümkün olduğunca yeniden kullanılır;
-# veri şeması ve analiz mantığı değişmez.
-_SESSION_LOCAL = threading.local()
-
+# TJK geçmiş, galop ve program çağrıları aynı Session/cookie havuzunu kullanır.
+# Ayrı Session tanımları önceki sürümde çerezlerin istekler arasında
+# taşınmamasına neden olabiliyordu.
 def _get_http_session() -> requests.Session:
-    session = getattr(_SESSION_LOCAL, "session", None)
-    if session is None:
-        session = requests.Session()
-        session.headers.update({
-            "User-Agent": "Race-Intelligence-Streamlit/34",
-            "Accept": "application/json,text/plain,*/*",
-        })
-        _SESSION_LOCAL.session = session
-    return session
+    return _HTTP_SESSION
 
 
 def normalize_text(value: Any) -> str:
@@ -1068,8 +1072,9 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
     için geçmiş verisini BİZİM SKOR'a kullanılabilir biçimde aktaramıyordu.
     """
     # TJK'nın herkese açık at geçmişi sayfası; VHS/X-Auth gerektirmez.
+    from urllib.parse import quote
     urls = [
-        f"https://www.tjk.org/TR/yarissever/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={at_id}"
+        f"{TJK_BASE}/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId={quote(str(at_id))}&QueryParameter_Yil=-1"
     ]
     last_error = None
 
