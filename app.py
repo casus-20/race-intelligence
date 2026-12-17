@@ -1147,11 +1147,18 @@ def get_horse_kgs(
 def get_horse_form(
     horse: Dict[str, Any],
 ) -> str:
-
-    return display_value(
+    value = display_value(
         horse.get("form")
         or horse.get("Forma")
+        or horse.get("last6")
+        or horse.get("SON6Y")
+        or horse.get("son6y")
     )
+    # SON6Y bazen başında eksi işaretiyle geliyor; TJK programındaki 112366
+    # gibi form dizisi pozitif karakter dizisi olarak gösterilmelidir.
+    if re.fullmatch(r"-\s*\d{1,6}", value):
+        value = value.lstrip("-").strip()
+    return value
 
 
 
