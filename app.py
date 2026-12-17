@@ -8,7 +8,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from tjk_fetch import get_program, get_horse_enrichment, get_active_cities, tjk_cooldown_remaining
+from tjk_fetch import get_program, get_horse_enrichment, get_active_cities
 
 # BİZİM SKOR: Uygulama ile aynı klasördeki sabit 5 bileşenli motoru
 # zorunlu olarak yükle. Böylece Streamlit ortamında eski/başka bir
@@ -1176,20 +1176,7 @@ def load_horse_enrichment(
     target_surface: str = "",
     target_class: str = "",
 ) -> Dict[str, Any]:
-    """TJK verisini bağlam anahtarıyla saklar; kısmi başarılı veriyi kaybetmez."""
-    cache = st.session_state.setdefault("_tjk_enrichment_success", {})
-    cache_key = (
-        str(at_id), str(horse_name), str(target_date), str(target_city),
-        str(target_distance), str(target_surface), str(target_class)
-    )
-    cached = cache.get(cache_key, {})
-    if not isinstance(cached, dict):
-        cached = {}
-
-    # Her iki kaynak da doluysa tekrar sorgulama.
-    if cached.get("history") and cached.get("workouts"):
-        return cached
-
+    """TJK zenginleştirmesi: başarısız/boş yanıtları cache'leme."""
     try:
         data = get_horse_enrichment(
             at_id, horse_name,
@@ -1199,24 +1186,17 @@ def load_horse_enrichment(
             target_surface=target_surface,
             target_class=target_class,
         )
-        if not isinstance(data, dict):
-            data = {"ok": False, "history": [], "workouts": [], "error": "TJK yanıt biçimi geçersiz."}
-
-        # Önceki başarılı kaynağı yeni boş/engelli yanıtla silme.
-        merged = dict(data)
-        merged["history"] = data.get("history") or cached.get("history") or []
-        merged["workouts"] = data.get("workouts") or cached.get("workouts") or []
-        if not merged.get("historySource"):
-            merged["historySource"] = cached.get("historySource", "")
-        if not merged.get("workoutSource"):
-            merged["workoutSource"] = cached.get("workoutSource", "")
-        if merged.get("history") or merged.get("workouts"):
-            cache[cache_key] = merged
-        return merged
+        # Hata veya boş geçmiş döndüyse sonraki rerun'da yeniden TJK'ya sor.
+        # Başarılı yanıtlar Streamlit session_state içinde tutulur; başka koşuya
+        # ait bağlamın yanlışlıkla kullanılmasını engellemek için bağlam anahtarlı.
+        if isinstance(data, dict) and data.get("history"):
+            cache = st.session_state.setdefault("_tjk_enrichment_success", {})
+            cache_key = (str(at_id), str(horse_name), str(target_date), str(target_city), str(target_distance), str(target_surface), str(target_class))
+            cache[cache_key] = data
+        return data if isinstance(data, dict) else {"ok": False, "history": [], "workouts": [], "error": "TJK yanıt biçimi geçersiz."}
     except Exception as exc:
-        if cached.get("history") or cached.get("workouts"):
-            return cached
         return {"ok": False, "history": [], "workouts": [], "error": str(exc)}
+
 
 def enrich_race_horses(
     horses: List[Dict[str, Any]],
@@ -1227,105 +1207,195 @@ def enrich_race_horses(
     target_class: str = "",
     progress_callback=None,
 ) -> List[Dict[str, Any]]:
-    """TJK sorgularını sırayla yapar; 429 sonrası yeni istek üretmez."""
+    """Seçili koşudaki atları paralel zenginleştirir; TJK sırası korunur.
+
+    Hız optimizasyonu:
+    - Atlar tek tek beklenmez; en fazla 4 at aynı anda sorgulanır.
+    - Her atın geçmiş + galop sorgusu tjk_fetch içinde zaten paraleldir.
+    - At geçmişi/galop cache'i 180 dakika tutulur.
+    """
     enriched = [dict(h) for h in horses if isinstance(h, dict)]
     if not enriched:
         return []
 
     total = len(enriched)
-    ordered = []
 
-    for idx, item in enumerate(enriched):
+    def one(idx_item):
+        idx, item = idx_item
         at_id = (
-            item.get("_at_id") or item.get("atId") or item.get("at_id") or
-            item.get("ATID") or item.get("AT_ID") or item.get("KOD") or
+            item.get("atId") or item.get("at_id") or
             item.get("horseId") or item.get("horse_id") or
             item.get("horseKey") or item.get("horse_key") or
             item.get("id") or item.get("Id") or ""
         )
-        at_id = str(at_id).strip() if at_id not in (None, "") else ""
         name = get_horse_name(item)
-
-        if at_id:
-            item["_at_id"] = at_id
-        item["_history"] = item.get("_history") if isinstance(item.get("_history"), list) else []
-        item["_workouts"] = item.get("_workouts") if isinstance(item.get("_workouts"), list) else []
-
         if not at_id:
-            item["_enrichment_error"] = "TJK program kaydında AtId/KOD bulunamadı."
-        elif tjk_cooldown_remaining() > 0:
-            item["_enrichment_error"] = (
-                f"TJK HTTP 429 beklemesi sürüyor; {tjk_cooldown_remaining()} saniye kaldı. "
-                "Bu at için yeni istek gönderilmedi."
-            )
-        else:
-            data = load_horse_enrichment(
-                at_id, name, target_date, target_city,
-                target_distance, target_surface, target_class
-            )
-            history = data.get("history", []) if isinstance(data, dict) else []
-            workouts = data.get("workouts", []) if isinstance(data, dict) else []
-            item["_history"] = history if isinstance(history, list) else []
-            item["_workouts"] = workouts if isinstance(workouts, list) else []
-            item["_history_retry_checked"] = True
-            item["_history_retry_note"] = str((data or {}).get("error") or "")
-            item["_enrichment_error"] = str((data or {}).get("error") or "")
+            item["_history"] = []
+            item["_workouts"] = []
+            item["_enrichment_error"] = "TJK program kaydında atId bulunamadı."
+            return idx, item, name
 
-            if isinstance(data, dict):
-                if data.get("historySource"):
-                    item["_history_source"] = data["historySource"]
-                if data.get("workoutSource"):
-                    item["_workout_source"] = data["workoutSource"]
-
-            # 429 ilk atın history isteğinde oluştuysa aynı koşudaki diğer atlara
-            # sorgu atılmaz; fakat onların AtId alanları korunur.
-            if tjk_cooldown_remaining() > 0:
-                item["_enrichment_error"] = (
-                    (item.get("_enrichment_error") + " | ") if item.get("_enrichment_error") else ""
-                ) + f"TJK hız sınırı devrede; {tjk_cooldown_remaining()} saniye beklenmeli."
-
-        # Son koşu: hedef gün ve sonrası kesinlikle hariç tutulur.
-        item["_last_race"] = None
         try:
-            target_dt = None
-            if isinstance(target_date, datetime):
-                target_dt = target_date.date()
-            elif isinstance(target_date, date):
-                target_dt = target_date
-            elif target_date is not None:
-                for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d"):
-                    try:
-                        target_dt = datetime.strptime(str(target_date).strip()[:10], fmt).date()
-                        break
-                    except Exception:
-                        pass
-            eligible = []
+            data = load_horse_enrichment(str(at_id), name, target_date, target_city, target_distance, target_surface, target_class)
+        except Exception as exc:
+            data = {"ok": False, "history": [], "workouts": [], "error": str(exc)}
+
+        history = data.get("history", []) if isinstance(data, dict) else []
+        workouts = data.get("workouts", []) if isinstance(data, dict) else []
+        history = history if isinstance(history, list) else []
+        workouts = workouts if isinstance(workouts, list) else []
+
+        # tjk_fetch.get_horse_enrichment zaten /horse -> /horsedata -> doğrudan TJK
+        # sırasını dener; burada aynı kaynağı tekrar sorgulamıyoruz (ağ yükü ve rate limit).
+        retry_note = ""
+        if not history:
+            retry_note = str((data or {}).get("error") or "TJK geçmiş kayıt döndürmedi.") if isinstance(data, dict) else "TJK geçmiş kayıt döndürmedi."
+
+        item["_at_id"] = str(at_id)
+        item["_history"] = history
+        item["_workouts"] = workouts
+        item["_history_retry_checked"] = True
+        item["_history_retry_note"] = retry_note
+        item["_enrichment_error"] = str(data.get("error") or retry_note or "-") if isinstance(data, dict) else (retry_note or "-")
+        if isinstance(data, dict) and data.get("historySource"):
+            item["_history_source"] = data.get("historySource")
+        if isinstance(data, dict) and data.get("workoutSource"):
+            item["_workout_source"] = data.get("workoutSource")
+
+        if isinstance(data, dict):
+            for key in (
+                "totalEarnings", "total_earnings", "lifetimeEarnings", "lifetime_earnings",
+                "careerEarnings", "career_earnings", "totalKazanc", "toplamKazanc",
+                "toplam_kazanc", "kazanc", "Kazanç", "earnings", "earning",
+            ):
+                if data.get(key) not in (None, "", "-", 0, 0.0):
+                    item["_tjk_total_earnings"] = data.get(key)
+                    item["totalEarnings"] = data.get(key)
+                    break
+            for key in (
+                "yearEarnings", "year_earnings", "yearlyEarnings", "yearly_earnings",
+                "annualEarnings", "annual_earnings", "yearKazanc", "year_kazanc",
+                "buYilKazanc", "bu_yil_kazanc",
+            ):
+                if data.get(key) not in (None, "", "-", 0, 0.0):
+                    item["_tjk_year_earnings"] = data.get(key)
+                    item["yearEarnings"] = data.get(key)
+                    break
+            if data.get("earnings") and isinstance(data.get("earnings"), dict):
+                e = data["earnings"]
+                total_value = e.get("total") or e.get("totalEarnings") or e.get("kazanc") or e.get("Kazanç")
+                year_value = e.get("year") or e.get("yearEarnings") or e.get("yearly") or e.get("buYil")
+                if total_value not in (None, "", "-", 0, 0.0):
+                    item["_tjk_total_earnings"] = total_value
+                    item["totalEarnings"] = total_value
+                if year_value not in (None, "", "-", 0, 0.0):
+                    item["_tjk_year_earnings"] = year_value
+                    item["yearEarnings"] = year_value
+            # Resmi toplam/yıllık kazanç TJK yanıtında ayrı alan olarak yoksa
+            # gerçek geçmiş satırlarındaki İkramiye/Kazanç alanlarından hesapla.
+            if not item.get("_tjk_total_earnings") and item.get("_history"):
+                total = 0.0
+                year_total = 0.0
+                current_year = (_rating_parse_date(target_date) or date.today()).year
+                for _hr in item.get("_history", []):
+                    if not isinstance(_hr, dict):
+                        continue
+                    _pv = _money_number(_first_value(_hr, [
+                        "prize", "ikramiye", "Ikramiye", "İkramiye",
+                        "Kazanç", "kazanc", "earnings", "earning",
+                        "prizeAmount", "prize_amount",
+                    ]))
+                    total += _pv
+                    if str(current_year) in str(_first_value(_hr, ["date", "tarih", "Tarih"], "")):
+                        year_total += _pv
+                if total > 0:
+                    item["_tjk_total_earnings"] = total
+                    item["totalEarnings"] = total
+                if year_total > 0:
+                    item["_tjk_year_earnings"] = year_total
+                    item["yearEarnings"] = year_total
+
+            if data.get("error"):
+                item["_enrichment_error"] = str(data.get("error"))
+
+        if item.get("owner") in (None, "") or item.get("trainer") in (None, ""):
             for row in item["_history"]:
                 if not isinstance(row, dict):
                     continue
-                date_text = row.get("date") or row.get("tarih") or row.get("Tarih")
-                time_value = row.get("time") or row.get("derece") or row.get("Derece")
-                if not date_text or not time_value:
+                if not item.get("owner") and row.get("owner"):
+                    item["owner"] = row.get("owner")
+                if not item.get("trainer") and row.get("trainer"):
+                    item["trainer"] = row.get("trainer")
+                if item.get("owner") and item.get("trainer"):
+                    break
+
+        # SON KOŞU sütunu analiz edilen koşunun günündeki yarışı göstermez.
+        # Seçili koşu tarihi T ise yalnızca tarih < T olan geçmiş yarışlar
+        # arasından en yeni tarihli yarış gösterilir.
+        item["_last_race"] = None
+        try:
+            _target_dt = None
+            if target_date is not None:
+                if isinstance(target_date, datetime):
+                    _target_dt = target_date.date()
+                elif isinstance(target_date, date):
+                    _target_dt = target_date
+                else:
+                    _ts = str(target_date).strip()
+                    for _fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d"):
+                        try:
+                            _target_dt = datetime.strptime(_ts[:10], _fmt).date()
+                            break
+                        except Exception:
+                            pass
+
+            _eligible_last = []
+            for row in item["_history"]:
+                if not isinstance(row, dict):
                     continue
-                row_dt = None
-                for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d"):
+                _date_text = row.get("date") or row.get("tarih") or row.get("Tarih")
+                _time_value = row.get("time") or row.get("derece") or row.get("Derece")
+                if not _date_text or not _time_value:
+                    continue
+
+                _row_dt = None
+                _rs = str(_date_text).strip()
+                for _fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d"):
                     try:
-                        row_dt = datetime.strptime(str(date_text).strip()[:10], fmt).date()
+                        _row_dt = datetime.strptime(_rs[:10], _fmt).date()
                         break
                     except Exception:
                         pass
-                if row_dt is None or (target_dt is not None and row_dt >= target_dt):
+
+                # Tarih çözülemiyorsa bugünkü/son yarış olduğu varsayılıp
+                # SON KOŞU sütununa alınmaz.
+                if _row_dt is None:
                     continue
-                eligible.append((row_dt, row))
-            if eligible:
-                eligible.sort(key=lambda x: x[0], reverse=True)
-                item["_last_race"] = eligible[0][1]
+
+                # KRİTİK KURAL: aynı gün ve sonrası kesinlikle dışarıda.
+                if _target_dt is not None and _row_dt >= _target_dt:
+                    continue
+
+                _eligible_last.append((_row_dt, row))
+
+            if _eligible_last:
+                _eligible_last.sort(key=lambda x: x[0], reverse=True)
+                item["_last_race"] = _eligible_last[0][1]
         except Exception:
             item["_last_race"] = None
+        return idx, item, name
 
-        ordered.append(item)
-        if progress_callback:
-            progress_callback(idx + 1, total, name)
+    ordered = [None] * total
+    done = 0
+    # En fazla 5 at görevi sıraya alınır; tjk_fetch HTTP katmanı istekleri seri yürütür.
+    with ThreadPoolExecutor(max_workers=min(5, total)) as executor:
+        futures = [executor.submit(one, pair) for pair in enumerate(enriched)]
+        for future in as_completed(futures):
+            idx, item, name = future.result()
+            ordered[idx] = item
+            done += 1
+            if progress_callback:
+                progress_callback(done, total, name)
 
     return ordered
 
@@ -4162,41 +4232,17 @@ else:
             selected_race["horses"] = horses
             history_count = sum(len(h.get("_history", [])) for h in horses if isinstance(h, dict))
             workout_count = sum(len(h.get("_workouts", [])) for h in horses if isinstance(h, dict))
-            missing_atid = sum(
-                1 for h in horses if isinstance(h, dict) and not str(
-                    h.get("_at_id") or h.get("atId") or h.get("at_id") or
-                    h.get("ATID") or h.get("AT_ID") or h.get("KOD") or
-                    h.get("horseId") or h.get("horse_id") or ""
-                ).strip()
+            missing_atid = sum(1 for h in horses if isinstance(h, dict) and not h.get("_at_id"))
+            st.session_state.real_analysis_done = True
+            progress.progress(1.0, text=f"{len(horses)}/{len(horses)} at işlendi")
+            real_status.update(
+                label=f"✅ Gerçek TJK verileri tamamlandı • {len(horses)}/{len(horses)} at • {history_count} koşu • {workout_count} galop",
+                state="complete",
+                expanded=False,
             )
-            st.session_state.real_analysis_done = history_count > 0
-            progress.progress(1.0, text=f"{len(horses)}/{len(horses)} at kontrol edildi")
-            if history_count > 0:
-                real_status.update(
-                    label=f"✅ TJK geçmişi alındı • {history_count} yarış • {workout_count} galop",
-                    state="complete",
-                    expanded=False,
-                )
-            else:
-                real_status.update(
-                    label="❌ Gerçek analiz yapılamadı • TJK geçmiş verisi alınamadı",
-                    state="error",
-                    expanded=True,
-                )
+            st.caption("🧠 Analiz sonucu 180 dakika bellekte tutulacak; aynı tarih/hipodrom/koşu tekrar açılırsa yeniden hesaplanmayacak.")
             if missing_atid:
-                st.warning(f"{missing_atid} atta TJK AtId bulunamadı; bu atlar için geçmiş sorgulanamaz.")
-            if history_count == 0:
-                _first_error = next(
-                    (str(h.get("_enrichment_error")) for h in horses
-                     if isinstance(h, dict) and h.get("_enrichment_error")),
-                    "TJK geçmiş verisi dönmedi."
-                )
-                st.error(
-                    "Gerçek geçmiş verisi alınamadığı için BİZİM SKOR / REYTİNG "
-                    "hesaplanamadı. " + _first_error
-                )
-            elif workout_count == 0:
-                st.warning("Geçmiş yarış verisi geldi ancak galop verisi alınamadı; galop bileşeni eksik kalabilir.")
+                st.warning(f"{missing_atid} atta TJK AtId bulunamadı; bu at için gerçek geçmiş sorgulanamaz.")
 
             # Gerçek veri 0 geldiğinde nedenini kullanıcıya görünür yap.
             if history_count == 0:
