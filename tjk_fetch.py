@@ -27,7 +27,7 @@ _HTTP_SESSION.headers.update({
 })
 _HTTP_LOCK = threading.RLock()
 _LAST_HTTP_AT = 0.0
-_MIN_REQUEST_GAP = 1.5
+_MIN_REQUEST_GAP = 6.0
 _COOLDOWN_UNTIL = 0.0
 _429_STREAK = 0
 _DISCOVERY_CACHE: Dict[str, Any] = {}
@@ -57,7 +57,10 @@ def _start_cooldown(response=None, default=900):
             except Exception:
                 pass
     _429_STREAK = min(_429_STREAK + 1, 5)
-    wait = max(wait, min(900 * (2 ** (_429_STREAK - 1)), 3600))
+    # Retry-After varsa TJK'nın bildirdiği süreye uy; yoksa kontrollü
+    # 60/120/240/480/600 saniyelik artan bekleme uygula.
+    if response is None or not str(response.headers.get("Retry-After", "")).strip():
+        wait = max(wait, min(60 * (2 ** (_429_STREAK - 1)), 600))
     _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, _time.time() + min(wait, 3600))
 
 
@@ -80,6 +83,12 @@ def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
             _start_cooldown(response, default=300)
             raise RuntimeError("TJK HTTP 403: erişim geçici olarak sınırlandı.")
         return response
+
+
+
+def tjk_cooldown_remaining() -> int:
+    """TJK rate-limit beklemesinin kalan saniyesi."""
+    return _cooldown_remaining()
 
 
 def _get_http_session() -> requests.Session:
