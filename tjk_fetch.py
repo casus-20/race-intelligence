@@ -52,6 +52,10 @@ def _get_http_session() -> requests.Session:
             "User-Agent": "Race-Intelligence-Streamlit/34",
             "Accept": "application/json,text/plain,*/*",
         })
+        import os
+        proxy = os.environ.get("TJK_PROXY", "").strip()
+        if proxy:
+            session.proxies.update({"http": proxy, "https": proxy})
         _SESSION_LOCAL.session = session
     return session
 
@@ -130,6 +134,7 @@ def format_date_tr(value: Any) -> str:
 TJK_BASE = "https://www.tjk.org"
 DYNAMIC_CITY_IDS = {}
 DYNAMIC_VENUE_URLS = {}
+LAST_DISCOVERY_ERROR = {"message": ""}
 _TJK_LOG = logging.getLogger("race_intelligence.tjk")
 
 def _tjk_headers():
@@ -439,9 +444,22 @@ def _discover_tjk_venues(date_value, timeout=25):
         f"?QueryParameter_Tarih={quote(dmy)}{era}"
     )
 
-    response = _get_http_session().get(
-        page_url, timeout=timeout, headers=_tjk_headers()
-    )
+    import time
+    response = None
+    for attempt in range(3):
+        try:
+            response = _get_http_session().get(
+                page_url, timeout=timeout, headers=_tjk_headers()
+            )
+        except requests.RequestException:
+            if attempt == 2:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        if response.status_code in (403, 429, 500, 502, 503, 504) and attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        break
     _TJK_LOG.warning(
         "[TJK_DISCOVERY] endpoint=Info/Page status=%s final_url=%s bytes=%s content_type=%s",
         response.status_code, response.url, len(response.content),
@@ -453,6 +471,12 @@ def _discover_tjk_venues(date_value, timeout=25):
             "TJK günlük program sayfası HTTP 429 döndürdü; erişim TJK tarafından "
             f"sınırlandı. Retry-After={retry_after or 'belirtilmedi'}. "
             "Başka endpoint veya proxy denenmedi."
+        )
+    if response.status_code == 403:
+        raise RuntimeError(
+            "TJK HTTP 403 döndürdü: TJK, Streamlit Cloud sunucusunun IP adresini "
+            "engelliyor olabilir. TJK_PROXY ortam değişkeni ile Türkiye çıkışlı "
+            "bir proxy tanımlayın."
         )
     response.raise_for_status()
 
@@ -471,6 +495,13 @@ def _discover_tjk_venues(date_value, timeout=25):
             "[TJK_DISCOVERY] Info/Page yanıtında sehir/program bilgisi bulunamadı; url=%s",
             response.url
         )
+        LAST_DISCOVERY_ERROR["message"] = (
+            f"TJK yanıt verdi (HTTP {response.status_code}, {len(response.content)} bayt) "
+            "ancak sayfada hipodrom bulunamadı. O gün yarış yok veya TJK sayfa yapısı/engel "
+            "sayfası (bot koruması) dönüyor olabilir."
+        )
+    else:
+        LAST_DISCOVERY_ERROR["message"] = ""
     return list(found)
 
 
@@ -1051,6 +1082,7 @@ def get_active_cities(date_value: Any) -> List[str]:
         discovered = _discover_tjk_venues(target, timeout=25) or []
     except Exception as exc:
         _TJK_LOG.exception("[TJK_CITIES] venue discovery failed: %s", exc)
+        LAST_DISCOVERY_ERROR["message"] = f"{type(exc).__name__}: {exc}"
         return []
 
     # Yalnızca Info/Page yanıtında gerçekten bulunan hipodromları döndür.
