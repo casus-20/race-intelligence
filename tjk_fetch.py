@@ -889,6 +889,7 @@ _HISTORY_KEYS = {
     "weight": ["weight", "kilo", "Kilo", "siklet", "Sıklet"],
     "jockey": ["jockey", "jokey", "Jokey", "jockeyName"],
     "group": ["group", "grup", "Grup"],
+    "raceNo": ["raceNo", "kosuNo", "KosuNo", "K. No", "No"],
     "raceName": ["raceName", "race_name", "kosu", "Koşu", "Koşu Adı", "race"],
     "raceType": ["raceType", "race_type", "kosuTuru", "Koşu Türü", "type", "tur"],
     "trainer": ["trainer", "antrenor", "Antrenör", "Antrenörü", "trainerName"],
@@ -917,12 +918,13 @@ def _normalize_history_row(row: Any) -> Dict[str, Any] | None:
     if isinstance(row, (list, tuple)):
         # TJK AtKosuBilgileri güncel HTML sırası:
         # Tarih, Şehir, Msf, Pist, S (bitiriş), Derece, Sıklet, Takı,
-        # Jokey, St (start/kulvar), Gny, Grup, K. No-K. Adı, Kcins,
-        # Ant., Sahip, HP, İkramiye, S20, Video, Foto.
+        # Jokey, St, Gny, Grup, K. No, K. Adı, Ant., Sahip,
+        # HP, İkramiye, S20, Video, Foto. K. No ve K. Adı ayrı TD'dir.
         cols = [
             "date", "city", "distance", "surface", "place", "time",
             "weight", "equipment", "jockey", "post", "odds", "group",
-            "raceName", "raceType", "trainer", "owner", "hp", "prize", "l20",
+            "raceNo", "raceName", "trainer", "owner", "hp", "prize",
+            "l20", "video", "photo",
         ]
         vals = list(row)
         if len(vals) < 6:
@@ -1085,8 +1087,16 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
     için geçmiş verisini BİZİM SKOR'a kullanılabilir biçimde aktaramıyordu.
     """
     # TJK'nın herkese açık at geçmişi sayfası; VHS/X-Auth gerektirmez.
+    # Bu URL, kullanıcının paylaştığı TJK istatistik sayfasındaki
+    # "Hipodrom / Jokey / Pist / Mesafe" bağlantılarının kullandığı
+    # gerçek büyük-küçük harf ve parametre adlarıyla aynıdır.
+    # TJK sayfası QueryParameter_YIL=-1 ile tüm yılları döndürür.
+    from urllib.parse import urlencode
+    query = urlencode({"QueryParameter_AtId": str(at_id), "QueryParameter_YIL": "-1"})
     urls = [
-        f"https://www.tjk.org/TR/yarissever/Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_Yil=-1&QueryParameter_AtId={at_id}"
+        f"{TJK_BASE}/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri?{query}",
+        # Bazı eski TJK sayfaları 1=1 parametresini de kullanır.
+        f"{TJK_BASE}/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri?1=1&{query}",
     ]
     last_error = None
 
@@ -1115,8 +1125,11 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
                 headers={
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Referer": "https://www.tjk.org/",
+                    "Referer": f"{TJK_BASE}/TR/YarisSever/Query/Page/AtKosuIstatistikleri?Atkodu={at_id}",
                     "Cache-Control": "no-cache",
+                    "Sec-Fetch-Dest": "document",
+                    "Sec-Fetch-Mode": "navigate",
+                    "Sec-Fetch-Site": "same-origin",
                 },
             )
             if response.status_code >= 400:
@@ -1151,18 +1164,21 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
                     continue
 
                 row: Dict[str, Any] = {}
-                if header_map:
+                # TJK'nın gerçek tbody satırında K. No ve K. Adı iki ayrı
+                # hücredir; thead başlığı ise bunları tek başlıkta birleştirir.
+                # Bu nedenle 19+ hücreli satırlarda başlık indekslerini değil,
+                # TJK'nın gözlenen 21 hücrelik satır sırasını kullan.
+                if len(texts) >= 19:
+                    cols = [
+                        "date", "city", "distance", "surface", "place", "time", "weight",
+                        "equipment", "jockey", "post", "odds", "group", "raceNo", "raceName",
+                        "trainer", "owner", "hp", "prize", "l20", "video", "photo",
+                    ]
+                    row = {cols[i]: texts[i] for i in range(min(len(cols), len(texts)))}
+                elif header_map:
                     for ci, key in header_map.items():
                         if ci < len(texts):
                             row[key] = texts[ci]
-                else:
-                    # Fallback: güncel TJK tablosunun bilinen 19 kolon sırası.
-                    cols = [
-                        "date", "city", "distance", "surface", "place", "time", "weight",
-                        "equipment", "jockey", "post", "odds", "group", "raceName", "raceType",
-                        "trainer", "owner", "hp", "prize", "l20",
-                    ]
-                    row = {cols[i]: texts[i] for i in range(min(len(cols), len(texts)))}
 
                 nr = _normalize_history_row(row)
                 if nr and nr.get("date"):
@@ -1244,9 +1260,12 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
     from urllib.parse import quote
     urls = []
     if at_id not in (None, ""):
-        urls.append(
-            f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?1=1&QueryParameter_AtId={quote(str(at_id))}"
-        )
+        # Atın kendi sayfasındaki "İdman İstatistikleri" bağlantısının
+        # kullandığı birebir açık URL biçimi.
+        urls.extend([
+            f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_AtId={quote(str(at_id))}",
+            f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?1=1&QueryParameter_AtId={quote(str(at_id))}",
+        ])
     elif horse_name:
         urls.extend([
             f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_ATADI={quote(horse_name)}",
@@ -1274,7 +1293,10 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
             response = _tjk_get(url, timeout=min(timeout, 30), headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Referer": f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri",
+                "Referer": f"{TJK_BASE}/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri?QueryParameter_AtId={quote(str(at_id or ''))}",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "same-origin",
             })
             response.raise_for_status()
             rows = _TJKTableParser().feed(response.text or "")
