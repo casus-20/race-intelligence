@@ -196,7 +196,7 @@ _TJK_LOG = logging.getLogger("race_intelligence.tjk")
 
 def _tjk_headers():
     return {"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36",
-            "Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept":"application/json,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language":"tr-TR,tr;q=0.9,en;q=0.8","Referer":TJK_BASE+"/"}
 
 def _html_text(value):
@@ -483,209 +483,186 @@ def _extract_tjk_venues_from_html(html: str) -> Dict[str, Dict[str, Any]]:
     return found
 
 
+def _tjk_json_date(date_value):
+    return datetime.strptime(normalize_date(date_value), "%Y-%m-%d").strftime("%Y%m%d")
+
+
+def _json_rows(payload):
+    """TJK-API JSON yanıtındaki hipodrom kayıtlarını listeler."""
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return []
+    for key in ("data", "hipodromlar", "hippodromes", "venues", "program", "kosular"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value
+    return []
+
+
 def _discover_tjk_venues(date_value, timeout=25):
-    """Hipodromları tek bir resmi Info/Page yanıtının HTML'sinden keşfeder.
-
-    Info/Data endpoint'leri 429 döndürdüğü için çağrılmaz. TJK'nın gerçek
-    günlük program görünümü olan Info/Page kullanılır. 429 durumunda başka
-    endpoint'lere veya şehir başına deneme isteklerine geçilmez.
-    """
-    from urllib.parse import quote
-    from datetime import timedelta
-
+    """TJK-API günlük JSON listesinden yalnız o tarihteki hipodromları bulur."""
     iso = normalize_date(date_value)
-    dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
-    era = "&Era=today" if iso == datetime.now().strftime("%Y-%m-%d") else ""
-    page_url = (
-        f"{TJK_BASE}/TR/YarisSever/Info/Page/GunlukYarisProgrami"
-        f"?QueryParameter_Tarih={quote(dmy)}{era}"
-    )
-
     cached = _DISCOVERY_CACHE.get(iso)
     if cached and _time.time() - cached[0] < _DISCOVERY_TTL:
         return list(cached[1])
 
-    remaining = _cooldown_remaining()
-    if remaining:
-        raise RuntimeError(
-            f"TJK erişimi sınırlandı (429). TJK'ya yaklaşık {remaining // 60 + 1} dk "
-            "boyunca yeni istek gönderilmiyor."
-        )
-
-    response = None
-    for attempt in range(2):
-        try:
-            response = _tjk_get(
-                page_url, timeout=timeout, headers=_tjk_headers()
-            )
-        except requests.RequestException:
-            if attempt == 1:
-                raise
-            _time.sleep(1.5)
-            continue
-        # Yalnızca geçici sunucu hatalarında bir kez daha dene; 403/429'da ASLA.
-        if response.status_code in (500, 502, 503, 504) and attempt == 0:
-            _time.sleep(1.5)
-            continue
-        break
-    _TJK_LOG.warning(
-        "[TJK_DISCOVERY] endpoint=Info/Page status=%s final_url=%s bytes=%s content_type=%s",
-        response.status_code, response.url, len(response.content),
-        response.headers.get("content-type", "")
-    )
-    if response.status_code in (403, 429):
-        _start_cooldown(response)
-    if response.status_code == 429:
-        retry_after = response.headers.get("Retry-After", "")
-        raise RuntimeError(
-            "TJK günlük program sayfası HTTP 429 döndürdü; erişim TJK tarafından "
-            f"sınırlandı. Retry-After={retry_after or 'belirtilmedi'}. "
-            "Başka endpoint veya proxy denenmedi."
-        )
-    if response.status_code == 403:
-        raise RuntimeError(
-            "TJK HTTP 403 döndürdü: TJK, Streamlit Cloud sunucusunun IP adresini "
-            "engelliyor olabilir. TJK_PROXY ortam değişkeni ile Türkiye çıkışlı "
-            "bir proxy tanımlayın."
-        )
+    url = f"https://ebayi.tjk.org/s/d/program/{_tjk_json_date(iso)}/yarislar.json"
+    response = _tjk_get(url, timeout=timeout, headers={
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://ebayi.tjk.org/",
+    })
     response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"TJK program JSON çözümlenemedi: {exc}") from exc
 
-    found = _extract_tjk_venues_from_html(response.text or "")
+    found = {}
+    for item in _json_rows(payload):
+        if not isinstance(item, dict):
+            continue
+        key = normalize_text(item.get("KEY") or item.get("key"))
+        raw_city = normalize_text(item.get("YER") or item.get("yer") or item.get("AD") or item.get("ad"))
+        city = _canonical_city_name(raw_city)
+        if not city and raw_city:
+            city = _canonical_city_name(re.sub(r"\\s+Hipodromu$", "", raw_city, flags=re.I))
+        if not key or not city:
+            continue
+        found[city] = {"id": CITY_IDS.get(city), "key": key, "name": raw_city}
+
     DYNAMIC_CITY_IDS.clear()
-    DYNAMIC_CITY_IDS.update({name: item["id"] for name, item in found.items()})
+    DYNAMIC_CITY_IDS.update({name: item.get("id") for name, item in found.items() if item.get("id")})
     DYNAMIC_VENUE_URLS.clear()
-    DYNAMIC_VENUE_URLS.update({name: item["url"] for name, item in found.items()})
-
-    _TJK_LOG.warning(
-        "[TJK_DISCOVERY] parsed_venue_count=%s venues=%s",
-        len(found), list(found.keys())
-    )
-    if not found:
-        _TJK_LOG.error(
-            "[TJK_DISCOVERY] Info/Page yanıtında sehir/program bilgisi bulunamadı; url=%s",
-            response.url
-        )
-        LAST_DISCOVERY_ERROR["message"] = (
-            f"TJK yanıt verdi (HTTP {response.status_code}, {len(response.content)} bayt) "
-            "ancak sayfada hipodrom bulunamadı. O gün yarış yok veya TJK sayfa yapısı/engel "
-            "sayfası (bot koruması) dönüyor olabilir."
-        )
-    else:
-        LAST_DISCOVERY_ERROR["message"] = ""
-        _DISCOVERY_CACHE[iso] = (_time.time(), list(found))
+    DYNAMIC_VENUE_URLS.update({name: item["key"] for name, item in found.items()})
+    LAST_DISCOVERY_ERROR["message"] = "" if found else "TJK günlük JSON yanıtında hipodrom kaydı bulunamadı."
+    _DISCOVERY_CACHE[iso] = (_time.time(), found)
+    _TJK_LOG.warning("[TJK_JSON_DISCOVERY] date=%s venues=%s", iso, list(found))
     return list(found)
 
 
-def _fetch_tjk_daily(date_value, city, timeout=45):
-    """Seçilen tarih/hipodrom programını doğrudan TJK günlük program sayfasından alır."""
-    from urllib.parse import urlencode, urlparse, parse_qs, quote
+def _first(item, *keys, default=""):
+    for key in keys:
+        value = item.get(key) if isinstance(item, dict) else None
+        if value not in (None, ""):
+            return value
+    return default
 
-    iso = normalize_date(date_value)
-    city = normalize_text(city)
-    city_key = _canonical_city_name(city)
-    cid = DYNAMIC_CITY_IDS.get(city) or DYNAMIC_CITY_IDS.get(city_key) or CITY_IDS.get(city)
-    if not cid:
-        raise ValueError(f"Bilinmeyen TJK hipodromu: {city}")
 
-    dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
-    _remaining = _cooldown_remaining()
-    if _remaining:
-        raise RuntimeError(
-            f"TJK erişimi sınırlandı (429); yaklaşık {_remaining // 60 + 1} dk sonra tekrar deneyin."
-        )
-    params = {
-        "QueryParameter_Tarih": dmy,
-        "SehirAdi": city,
-        "SehirId": str(cid),
+def _to_int_or_text(value):
+    text = normalize_text(value)
+    return int(text) if text.isdigit() else text
+
+
+def _map_tjk_json_horse(horse):
+    if not isinstance(horse, dict):
+        return {}
+    mapped = dict(horse)
+    mapped.update({
+        "atId": str(_first(horse, "KOD", "ATID", "AtId", "atId", "ID", "id")),
+        "no": _first(horse, "NO", "S", "NUMARA", "no"),
+        "name": _first(horse, "AD", "ATADI", "AT_ADI", "name", "horseName"),
+        "age": _first(horse, "YAS", "YAŞ", "age"),
+        "weight": _first(horse, "KILO", "KİLO", "SIKLET", "SİKLET", "weight"),
+        "jockey": _first(horse, "JOKEYADI", "JOKEY", "JOKEY_ADI", "jockey"),
+        "trainer": _first(horse, "ANTRENORADI", "ANTRENOR", "ANTRENÖR", "trainer"),
+        "owner": _first(horse, "SAHIPADI", "SAHIP", "SAHİP", "owner"),
+        "hp": _first(horse, "HP", "HANDIKAPPUANI", "RT", "hp"),
+        "last6": _first(horse, "SON6", "SON_ALTI", "SON6KOSU", "last6"),
+        "agf": _first(horse, "AGF1", "AGF", "agf"),
+        "odds": _first(horse, "GANYAN", "GNY", "ODDS", "odds"),
+        "st": _first(horse, "START", "ST", "KULVAR", "st"),
+        "kgs": _first(horse, "KGS", "kgs"),
+        "form": _first(horse, "FORMA", "SON6", "form"),
+        "equipment": _first(horse, "TAKI", "equipment"),
+    })
+    if not mapped.get("atId"):
+        mapped.pop("atId", None)
+    return normalize_horse(mapped)
+
+
+def _race_records(payload):
+    """TJK full JSON içindeki koşu koleksiyonunu farklı sürümlere toleranslı bulur."""
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return []
+    for key in ("kosular", "KOSULAR", "races", "RACE", "race", "data"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            # RACE bazı TJK-API sürümlerinde numaralı sözlük olabilir.
+            return list(value.values())
+    return []
+
+
+def _map_tjk_json_race(race, index):
+    if not isinstance(race, dict):
+        return None
+    raw_horses = _first(race, "atlar", "ATLAR", "horses", "AT", default=[])
+    if isinstance(raw_horses, dict):
+        raw_horses = list(raw_horses.values())
+    horses = [_map_tjk_json_horse(h) for h in raw_horses if isinstance(h, dict)] if isinstance(raw_horses, list) else []
+    if not horses:
+        return None
+    no = _first(race, "NO", "KOSUNO", "KOSU_NO", "no", default=index)
+    distance = _first(race, "MESAFE", "DISTANCE", "distance")
+    surface = _first(race, "PISTADI_TR", "PIST", "PİST", "SURFACE", "surface")
+    race_type = _first(race, "CINSDETAY_TR", "GRUP_TR", "KOSUTIPI", "raceType")
+    name = _first(race, "KOSUADI", "AD", "KOSU_ADI", "name", default=f"Koşu {no}")
+    return {
+        **race,
+        "no": _to_int_or_text(no),
+        "time": _first(race, "SAAT", "TIME", "time"),
+        "name": name,
+        "meta": {
+            "distance": _to_int_or_text(distance) if distance else None,
+            "surface": surface,
+            "raceName": name,
+            "raceType": race_type,
+            "detail": _first(race, "BILGI_TR", "BILGI", "ACIKLAMA", default=""),
+            "raw": race,
+        },
+        "horses": horses,
     }
-    if iso == datetime.now().strftime("%Y-%m-%d"):
-        params["Era"] = "today"
 
-    # TJK'nın web arayüzünde kullanılan Page endpoint'i birincil kaynaktır.
-    # Sehir endpoint'i yalnızca alternatif olarak denenir.
-    paths = [
-        # TJK Data sayfasındaki gerçek şehir sekmesi hedefi.
-        "/TR/YarisSever/Info/Sehir/GunlukYarisProgrami",
-        # Aynı bölümdeki Page görünümü yedek.
-        "/TR/YarisSever/Info/Page/GunlukYarisProgrami",
-    ]
-    last_error = None
-    for path in paths:
-        url = f"{TJK_BASE}{path}?{urlencode(params)}"
-        try:
-            response = _tjk_get(
-                url, timeout=timeout, headers=_tjk_headers()
-            )
-            _TJK_LOG.warning("[TJK_DAILY] city=%s city_id=%s status=%s final_url=%s bytes=%s content_type=%s",
-                             city, cid, response.status_code, response.url, len(response.content),
-                             response.headers.get("content-type", ""))
-            if response.status_code in (403, 429):
-                _start_cooldown(response)
-                last_error = f"TJK HTTP {response.status_code}: erişim sınırlandı"
-                break
-            if response.status_code >= 400:
-                last_error = f"TJK HTTP {response.status_code}: {response.url}"
-                continue
 
-            final_url = urlparse(response.url)
-            final_params = parse_qs(final_url.query)
-            returned_city = (
-                (final_params.get("SehirAdi") or final_params.get("sehirAdi") or [""])[0]
-            )
-            returned_city_id = (
-                (final_params.get("SehirId") or final_params.get("sehirId") or [""])[0]
-            )
-            if returned_city and _canonical_city_name(returned_city) != city_key:
-                last_error = f"TJK farklı hipodrom döndürdü: {returned_city}"
-                continue
-            if returned_city_id and str(returned_city_id) != str(cid):
-                last_error = f"TJK şehir kimliği uyuşmuyor: {returned_city_id}"
-                continue
+def _fetch_tjk_daily(date_value, city, timeout=45):
+    """Seçilen hipodromun programını TJK ebayi JSON uç noktalarından alır."""
+    iso = normalize_date(date_value)
+    city = _canonical_city_name(city)
+    if city not in DYNAMIC_VENUE_URLS:
+        _discover_tjk_venues(iso, timeout=min(timeout, 25))
+    venue_key = DYNAMIC_VENUE_URLS.get(city)
+    if not venue_key:
+        raise RuntimeError(f"{iso} tarihinde TJK JSON listesinde {city} hipodromu bulunamadı.")
 
-            page_text = _html_text(response.text or "")
-            date_tokens = re.findall(r"\b\d{1,2}[./]\d{1,2}[./]20\d{2}\b", page_text)
-            page_dates = set()
-            for token in date_tokens:
-                try:
-                    page_dates.add(normalize_date(token.replace(".", "/")))
-                except Exception:
-                    pass
-            if page_dates and iso not in page_dates:
-                last_error = (
-                    f"TJK yanıtında {dmy} tarihi bulunamadı; sayfadaki tarihler: "
-                    + ", ".join(sorted(page_dates))
-                )
-                continue
+    url = f"https://ebayi.tjk.org/s/d/program/{_tjk_json_date(iso)}/full/{venue_key}.json"
+    response = _tjk_get(url, timeout=timeout, headers={
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://ebayi.tjk.org/",
+    })
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"TJK {city} program JSON çözümlenemedi: {exc}") from exc
 
-            races = _parse_tjk_daily(response.text)
-            if not races:
-                last_error = f"TJK {city} için {dmy} tarihinde koşu tablosu bulunamadı: {response.url}"
-                _TJK_LOG.error("[TJK_DAILY] no races parsed city=%s url=%s title=%s body_preview=%r",
-                               city, response.url,
-                               re.search(r"<title[^>]*>(.*?)</title>", response.text or "", re.I | re.S).group(1)[:180]
-                               if re.search(r"<title[^>]*>(.*?)</title>", response.text or "", re.I | re.S) else "",
-                               _html_text((response.text or "")[:700]))
-                continue
-
-            races.sort(key=lambda item: int(item.get("no") or 999))
-            count = sum(len(item.get("horses", [])) for item in races)
-            return {
-                "ok": True,
-                "source": "TJK Günlük Yarış Programı (doğrudan)",
-                "date": iso,
-                "city": city,
-                "status": response.status_code,
-                "sourceUrl": response.url,
-                "raceCount": len(races),
-                "horseCount": count,
-                "races": races,
-            }
-        except requests.RequestException as exc:
-            last_error = f"TJK bağlantı hatası ({city}, {dmy}): {type(exc).__name__}: {exc}"
-            _TJK_LOG.exception("[TJK_DAILY] network error city=%s url=%s", city, url)
-
-    _TJK_LOG.error("[TJK_DAILY] failed city=%s date=%s reason=%s", city, dmy, last_error)
-    raise RuntimeError(last_error or f"TJK {city} için {dmy} programı alınamadı.")
+    races = []
+    for index, race in enumerate(_race_records(payload), start=1):
+        mapped = _map_tjk_json_race(race, index)
+        if mapped:
+            races.append(mapped)
+    races.sort(key=lambda r: int(r.get("no") or 999) if str(r.get("no", "")).isdigit() else 999)
+    if not races:
+        raise RuntimeError(f"TJK {city} için {iso} tarihli full JSON içinde koşu/at kaydı bulunamadı.")
+    horse_count = sum(len(r.get("horses", [])) for r in races)
+    return {
+        "ok": True, "source": "TJK ebayi JSON (doğrudan)", "date": iso,
+        "city": city, "status": response.status_code, "sourceUrl": response.url,
+        "raceCount": len(races), "horseCount": horse_count, "races": races,
+    }
 
 
 def fetch_TJK(date_value: Any, city: str, timeout: int = 45) -> Dict[str, Any]:
@@ -767,7 +744,7 @@ def get_program(
         "ok": True,
         "source": data.get(
             "source",
-            "TJK Günlük Yarış Programı",
+            "TJK ebayi JSON",
         ),
         "date": iso_date,
         "date_tr": format_date_tr(iso_date),
@@ -818,7 +795,7 @@ def get_program(
 
             "source": data.get(
                 "source",
-                "TJK Günlük Yarış Programı",
+                "TJK ebayi JSON",
             ),
 
             "source_url": data.get(
