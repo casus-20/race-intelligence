@@ -134,7 +134,13 @@ def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
     request_headers["Accept"] = _HTTP_SESSION.headers.get(
         "Accept", "application/json, text/javascript, */*; q=0.01"
     )
-    response = _HTTP_SESSION.get(url, timeout=timeout, headers=request_headers, **kwargs)
+    # requests.Session çerez havuzu ve bağlantı adaptörleri eşzamanlı
+    # kullanımlarda bazı TJK yanıtlarının/çerez güncellemelerinin karışmasına
+    # neden olabilir. Program, geçmiş ve galop aynı oturumu kullandığından
+    # gerçek GET işlemini de ortak kilitle seri hale getir. Bu bir bekleme
+    # süresi veya retry değildir; istekler sırayla, hemen gönderilir.
+    with _HTTP_LOCK:
+        response = _HTTP_SESSION.get(url, timeout=timeout, headers=request_headers, **kwargs)
     if response.status_code == 429:
         retry_after = response.headers.get("Retry-After", "")
         detail = f" TJK Retry-After: {retry_after}." if retry_after else ""
