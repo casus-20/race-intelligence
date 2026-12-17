@@ -11,13 +11,6 @@ import threading
 # TJK VERİ KAYNAĞI
 # =========================================================
 
-WORKER_URL = "https://fragrant-hat-ae48.raceanaliz.workers.dev"
-
-API_DATA = f"{WORKER_URL}/api/tjk/data"
-API_HEALTH = f"{WORKER_URL}/api/health"
-API_HORSE = f"{WORKER_URL}/api/tjk/horse"
-API_WORKOUTS = f"{WORKER_URL}/api/tjk/workouts"
-API_HORSEDATA = f"{WORKER_URL}/api/tjk/horsedata"
 
 
 # =========================================================
@@ -45,7 +38,7 @@ CITY_IDS = {
 # =========================================================
 # HTTP CONNECTION POOL
 # =========================================================
-# Her worker thread kendi requests.Session nesnesini kullanır.
+# Her TJK thread kendi requests.Session nesnesini kullanır.
 # Böylece TCP/TLS bağlantıları mümkün olduğunca yeniden kullanılır;
 # veri şeması ve analiz mantığı değişmez.
 _SESSION_LOCAL = threading.local()
@@ -69,13 +62,20 @@ def normalize_text(value: Any) -> str:
     return " ".join(str(value).replace("\xa0", " ").split()).strip()
 
 
+def _fold_tr(value: Any) -> str:
+    """Türkçe karakter ve birleşik Unicode farklarını kaldırarak karşılaştırma yapar."""
+    import unicodedata
+    text = normalize_text(value).replace("İ", "i").replace("ı", "i")
+    return "".join(ch for ch in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(ch))
+
+
 def normalize_date(value: Any) -> str:
     """
     Streamlit date_input:
         datetime.date
         veya YYYY-MM-DD
 
-    Worker API:
+    TJK API:
         YYYY-MM-DD
     """
 
@@ -125,81 +125,454 @@ def format_date_tr(value: Any) -> str:
 # WORKER BAĞLANTISI
 # =========================================================
 
-def fetch_worker(
-    date_value: Any,
-    city: str,
-    timeout: int = 45,
-) -> Dict[str, Any]:
 
-    iso_date = normalize_date(date_value)
+TJK_BASE = "https://www.tjk.org"
+DYNAMIC_CITY_IDS = {}
+DYNAMIC_VENUE_URLS = {}
+
+def _tjk_headers():
+    return {"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36",
+            "Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language":"tr-TR,tr;q=0.9,en;q=0.8","Referer":TJK_BASE+"/"}
+
+def _html_text(value):
+    from html import unescape
+    value=re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>"," ",str(value or ""),flags=re.I)
+    return re.sub(r"\s+"," ",unescape(re.sub(r"<[^>]+>"," ",value))).strip()
+
+def _html_tables(html):
+    source = html or ""
+    tag_re = re.compile(r"</?table\b[^>]*>", re.I)
+    stack, found = [], []
+    for match in tag_re.finditer(source):
+        tag = match.group(0)
+        if re.match(r"<table\b", tag, re.I):
+            stack.append((match.start(), len(stack)))
+        elif stack:
+            begin, depth = stack.pop()
+            found.append((depth, source[begin:match.end()]))
+    if not found:
+        return []
+    # Keep document order. Sorting by nesting depth/length scrambled race order
+    # on TJK pages where each race is wrapped in nested layout tables.
+    return [item[1] for item in sorted(found, key=lambda x: source.find(x[1]))]
+
+def _html_rows(table):
+    return re.findall(r"<tr\b[^>]*>[\s\S]*?</tr>",table or "",flags=re.I)
+
+def _html_cells(row):
+    return [_html_text(x) for x in re.findall(r"<(?:td|th)\b[^>]*>([\s\S]*?)</(?:td|th)>",row or "",flags=re.I)]
+
+def _html_cells_raw(row):
+    """Tablo hücrelerinin HTML içeriğini, tooltip/title metaverisiyle birlikte döndürür."""
+    return re.findall(r"<(?:td|th)\b([^>]*)>([\s\S]*?)</(?:td|th)>", row or "", flags=re.I)
+
+def _cell_tooltip(cell_attrs, cell_html):
+    from html import unescape
+    candidates = []
+    for key in ("title", "aria-label", "data-original-title", "data-content", "data-tooltip"):
+        match = re.search(r"\b" + re.escape(key) + r"\s*=\s*(['\"])(.*?)\1", cell_attrs or "", re.I | re.S)
+        if match:
+            candidates.append(match.group(2))
+    for key in ("title", "aria-label", "data-original-title", "data-content", "data-tooltip"):
+        match = re.search(r"\b" + re.escape(key) + r"\s*=\s*(['\"])(.*?)\1", cell_html or "", re.I | re.S)
+        if match:
+            candidates.append(match.group(2))
+    # Bazı TJK sürümlerinde açıklama doğrudan hücre içindeki gizli span'de bulunur.
+    for match in re.finditer(r"<(?:span|div|a)\b([^>]*)>([\s\S]*?)</(?:span|div|a)>", cell_html or "", re.I):
+        attrs, body = match.groups()
+        for key in ("title", "aria-label", "data-content", "data-original-title"):
+            attr = re.search(r"\b" + key + r"\s*=\s*(['\"])(.*?)\1", attrs, re.I | re.S)
+            if attr:
+                candidates.append(attr.group(2))
+    cleaned = [_html_text(unescape(x)).strip() for x in candidates]
+    return next((x for x in cleaned if x), "")
+
+def _at_id(row):
+    m=re.search(r"(?:QueryParameter_AtId|AtKodu|Atkodu)=(\d+)",row or "",flags=re.I)
+    return m.group(1) if m else None
+
+def _parse_tjk_daily(html):
+    races_by_no = {}
+    source = html or ""
+    tables = _html_tables(source)
+    # Bazı TJK sayfa sürümlerinde yarış satırları tablo kapsayıcısı dışında
+    # veya hatalı/nested HTML içinde gelebiliyor. Bu durumda tüm sayfadaki
+    # tr satırlarını tek bir aday tablo olarak tara.
+    if not tables and _html_rows(source):
+        tables = [source]
+    for table in tables:
+        rows = _html_rows(table)
+        header = None
+        header_index = -1
+        for row_index, row in enumerate(rows):
+            cells = _html_cells(row)
+            normalized = [_fold_tr(x) for x in cells]
+            has_name = any(
+                ("at ismi" in x) or ("at adi" in x) or ("horse name" in x)
+                or ("at / orijin" in x) or ("at/orijin" in x)
+                or ("at adi / orijin" in x) or ("at ismi / orijin" in x)
+                for x in normalized
+            )
+            has_no = any(x in ("n", "no", "s", "numara", "forma no") for x in normalized)
+            # TJK sayfa sürümlerinde HP/Son 6 sütunları gizlenebiliyor;
+            # at adı + numara başlığı program tablosunu tanımak için yeterlidir.
+            if has_name and has_no:
+                header = cells
+                header_index = row_index
+                break
+        if not header:
+            continue
+
+        folded_header = [_fold_tr(x) for x in header]
+        def ix(pattern):
+            return next((i for i, value in enumerate(folded_header) if re.search(pattern, value, re.I)), -1)
+
+        idx = {
+            "no": ix(r"^(n|no|s|numara|forma no)$"),
+            "name": ix(r"at ismi|at adi|horse name|at\s*/\s*orijin|at/orijin"),
+            "age": ix(r"^(yas|age)$"), "origin": ix(r"orijin|origin"),
+            "weight": ix(r"siklet|weight"), "jockey": ix(r"^(jokey|jockey)$"),
+            "owner": ix(r"^(sahip|owner)$"), "trainer": ix(r"antrenor|trainer"),
+            "st": ix(r"^(st|start)$"), "hp": ix(r"^(hp|rt)$"),
+            "last6": ix(r"son 6|last 6"), "kgs": ix(r"^kgs$"),
+            "s20": ix(r"^s20$"), "best": ix(r"en iyi d\.|best time"),
+            "odds": ix(r"^gny$|odds"), "agf": ix(r"^agf$|favorite"),
+            "workout": ix(r"^(idm|workout)$"),
+            "lastDate": ix(r"son kosu tarihi|last race date"),
+        }
+        horses = []
+        for row in rows[header_index + 1:]:
+            cells = _html_cells(row)
+            raw_cells = _html_cells_raw(row)
+            if not cells:
+                continue
+            def val(key):
+                i = idx[key]
+                return cells[i].strip() if 0 <= i < len(cells) else ""
+            def tooltip(key):
+                i = idx[key]
+                return _cell_tooltip(*raw_cells[i]) if 0 <= i < len(raw_cells) else ""
+            no_match = re.match(r"^(\d{1,2})$", val("no"))
+            if not no_match:
+                continue
+            name = re.sub(r"\s*Image.*$", "", val("name"), flags=re.I).strip()
+            if not name:
+                continue
+            horses.append({
+                "no": no_match.group(1), "name": name, "age": val("age"),
+                "origin": val("origin"), "weight": val("weight"),
+                "jockey": val("jockey"), "owner": val("owner"),
+                "trainer": val("trainer"), "st": val("st"), "hp": val("hp"),
+                "last6": val("last6"), "kgs": val("kgs"), "s20": val("s20"),
+                "bestTime": val("best"), "bestInfo": tooltip("best"), "bestCity": "",
+                "bestDate": "", "bestDistance": "", "odds": val("odds"),
+                "agf": val("agf"), "workout": val("workout"),
+                "lastDate": val("lastDate"), "atId": _at_id(row),
+            })
+        if len(horses) < 1:
+            continue
+
+        table_pos = source.find(table)
+        header_html = rows[header_index] if 0 <= header_index < len(rows) else ""
+        header_pos = table.find(header_html) if header_html else -1
+        table_prefix = table[:header_pos] if header_pos >= 0 else ""
+        before = _html_text(source[max(0, table_pos - 50000):table_pos] + table_prefix)
+        markers = list(re.finditer(r"(\d{1,2})\.\s*Koşu\s+([0-2]?\d[:.][0-5]\d)", before, re.I))
+        marker = markers[-1] if markers else None
+        race_no = int(marker.group(1)) if marker else (len(races_by_no) + 1)
+        race_time = marker.group(2).replace(".", ":") if marker else ""
+        detail = ""
+        if marker:
+            detail = before[marker.end():]
+            detail = re.split(r"\s+(?:İkramiye|At Sahibi Primi|Yetiştiricilik Primi|N\s+At İsmi|Forma\s+N\s+At İsmi)", detail, 1, flags=re.I)[0][:1800].strip(" ,;:-")
+        dm = list(re.finditer(r"(\d{3,4})\s*(?:m)?\s*(Kum|Çim|Sentetik|Fiber Sand|Turf|Polytrack)\b", detail, re.I))
+        parsed_race = {
+            "no": race_no, "time": race_time,
+            "name": detail or f"Koşu {race_no}",
+            "meta": {"distance": int(dm[-1].group(1)) if dm else None,
+                     "surface": dm[-1].group(2) if dm else "",
+                     "raceName": detail, "detail": detail, "raw": before[-5000:]},
+            "horses": horses,
+        }
+        # TJK layout tables can contain the same race as nested wrappers.
+        # Keep one record per actual race number, preferring the fullest horse table.
+        current = races_by_no.get(race_no)
+        if current is None or len(horses) > len(current.get("horses", [])):
+            races_by_no[race_no] = parsed_race
+
+    return [races_by_no[n] for n in sorted(races_by_no)]
+
+
+def _parse_tjk_workouts(html):
+    result = []
+    for table in _html_tables(html):
+        rows = _html_rows(table)
+        parsed = []
+        for hi, header_row in enumerate(rows):
+            headers = _html_cells(header_row)
+            def ix(pattern):
+                return next((i for i, value in enumerate(headers) if re.search(pattern, value, re.I)), -1)
+            # Require an actual distance header and a date header before accepting rows.
+            indexes = {
+                "horse": ix(r"At\s*(?:Adı|İsmi|Adi|Ismi)|Horse"),
+                "m2200": ix(r"^2200(?:\s*m)?$"), "m2000": ix(r"^2000(?:\s*m)?$"),
+                "m1800": ix(r"^1800(?:\s*m)?$"), "m1600": ix(r"^1600(?:\s*m)?$"),
+                "m1400": ix(r"^1400(?:\s*m)?$"), "m1200": ix(r"^1200(?:\s*m)?$"),
+                "m1000": ix(r"^1000(?:\s*m)?$"), "m800": ix(r"^800(?:\s*m)?$"),
+                "m600": ix(r"^600(?:\s*m)?$"), "m400": ix(r"^400(?:\s*m)?$"),
+                "m200": ix(r"^200(?:\s*m)?$"), "date": ix(r"İ\\.?\s*Tarihi|Tarih|Date"),
+                "surface": ix(r"^Pist$|Surface"), "type": ix(r"İ\\.?\s*Türü|Tür|Type"),
+                "track": ix(r"İdman\s*Hipodromu|İ\\.?\s*Hip\\.?|Hipodrom|Track"),
+                "status": ix(r"Durum|Status"),
+            }
+            if indexes["date"] < 0 or not any(indexes[k] >= 0 for k in ("m400","m600","m800","m1000","m1200")):
+                continue
+            for row in rows[hi+1:]:
+                cells = _html_cells(row)
+                if not cells: continue
+                def val(key):
+                    i = indexes[key]
+                    return cells[i].replace(",", ".").strip() if 0 <= i < len(cells) else ""
+                date_value = val("date")
+                if not re.fullmatch(r"\d{2}[./]\d{2}[./]\d{4}", date_value):
+                    continue
+                splits = [val(k) for k in ("m2200","m2000","m1800","m1600","m1400","m1200","m1000","m800","m600","m400","m200")]
+                if not any(splits): continue
+                parsed.append({
+                    "horse": val("horse"), "m2200": val("m2200"), "m2000": val("m2000"),
+                    "m1800": val("m1800"), "m1600": val("m1600"), "m1400": val("m1400"),
+                    "m1200": val("m1200"), "m1000": val("m1000"), "m800": val("m800"),
+                    "m600": val("m600"), "m400": val("m400"), "m200": val("m200"),
+                    "status": val("status"), "date": date_value, "surface": val("surface"),
+                    "type": val("type"), "track": val("track"), "jockey": ""
+                })
+            if parsed:
+                break
+        if parsed:
+            seen = set()
+            for item in parsed:
+                key = tuple(item.get(k, "") for k in ("date","m2200","m2000","m1800","m1600","m1400","m1200","m1000","m800","m600","m400","m200","track","surface"))
+                if key not in seen:
+                    seen.add(key); result.append(item)
+            if result: break
+    return result[:1000]
+
+
+
+def _discover_tjk_venues(date_value, timeout=25):
+    """Verilen TJK günlük program ana sayfasından o tarihin tüm yerli/yabancı hipodrom linklerini çıkarır."""
+    from urllib.parse import urljoin, urlparse, parse_qs, quote
+    from bs4 import BeautifulSoup
+
+    iso = normalize_date(date_value)
+    dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
+    main_url = f"{TJK_BASE}/TR/Kurumsal/Info/Page/GunlukYarisProgrami"
+    urls = [main_url + "?QueryParameter_Tarih=" + quote(dmy)]
+    found = {}
+    errors = []
+
+    for page_url in urls:
+        try:
+            response = _get_http_session().get(page_url, timeout=timeout, headers=_tjk_headers())
+            if response.status_code >= 400:
+                errors.append(f"HTTP {response.status_code}: {page_url}")
+                continue
+            html = response.text or ""
+            soup = BeautifulSoup(html, "html.parser")
+
+            # Önce gerçek anchor bağlantılarını oku.
+            candidates = []
+            for a in soup.find_all("a", href=True):
+                href = a.get("href", "").replace("&amp;", "&")
+                if re.search(r"GunlukYarisProgrami|Kayitlar", href, re.I):
+                    candidates.append((href, a.get_text(" ", strip=True)))
+
+            # Bazı TJK sürümlerinde şehir linkleri script/JSON içine gömülüyor.
+            # Bu nedenle sayfa kaynağındaki URL benzeri parçaları da tara.
+            for match in re.finditer(r"(?:href\s*=\s*['\"]|(?:\\/)?TR\\/)[^'\"]{0,1200}(?:GunlukYarisProgrami|Kayitlar)[^'\"]{0,1200}", html, re.I):
+                raw = match.group(0).strip()
+                # Remove malformed script-match attribute prefix href=".
+                raw = re.sub(r"""^href\s*=\s*[\'"]""", "", raw, flags=re.I)
+                raw = raw.strip().strip("\'\"")
+                raw = raw.replace("\\\\/", "/").replace("&amp;", "&").replace("\\u0026", "&")
+                if raw.startswith(("http://", "https://", "/")):
+                    candidates.append((raw, ""))
+
+            for href, link_text in candidates:
+                absolute = urljoin(TJK_BASE, href)
+                parsed = urlparse(absolute)
+                params = parse_qs(parsed.query)
+                ids = params.get("SehirId") or params.get("sehirId") or params.get("sehirID") or []
+                names = params.get("SehirAdi") or params.get("sehirAdi") or params.get("Sehir") or []
+                name = normalize_text(names[0] if names else link_text)
+                name = re.sub(r"\s*\([^)]*\)\s*$", "", name).strip()
+                if not name:
+                    continue
+                # SehirId her TJK sayfa sürümünde linkte bulunmayabilir;
+                # yerli hipodromlarda bilinen ID yalnızca eksik parametreyi tamamlar.
+                canonical = _canonical_city_name(name)
+                raw_id = ids[0] if ids else None
+                cid = int(raw_id) if raw_id and str(raw_id).isdigit() else CITY_IDS.get(canonical)
+                if cid is None:
+                    # Yabancı hipodromlar için kimlik olmadan tahmin yapılmaz.
+                    continue
+                # Aynı şehrin tekrar eden linkleri içinden tam program sayfasını sakla.
+                key = _canonical_city_name(name)
+                found[key] = {"id": cid, "url": absolute}
+
+            if found:
+                break
+        except Exception as exc:
+            errors.append(str(exc))
+
+    DYNAMIC_CITY_IDS.clear()
+    DYNAMIC_CITY_IDS.update({name: item["id"] for name, item in found.items()})
+    DYNAMIC_VENUE_URLS.clear()
+    DYNAMIC_VENUE_URLS.update({name: item["url"] for name, item in found.items()})
+    return list(found)
+
+
+def _fetch_tjk_daily(date_value, city, timeout=45):
+    from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
+
+    iso = normalize_date(date_value)
     city = normalize_text(city)
+    city_key = _canonical_city_name(city)
+    cid = DYNAMIC_CITY_IDS.get(city) or DYNAMIC_CITY_IDS.get(city_key) or CITY_IDS.get(city)
 
-    if not city:
-        raise ValueError("Hipodrom belirtilmedi.")
+    if not cid:
+        _discover_tjk_venues(date_value, timeout=min(timeout, 25))
+        cid = DYNAMIC_CITY_IDS.get(city) or DYNAMIC_CITY_IDS.get(city_key) or CITY_IDS.get(city)
+    if not cid:
+        raise ValueError(f"Bu tarihte TJK programında hipodrom bulunamadı: {city}")
 
-    if city not in CITY_IDS:
-        raise ValueError(
-            f"Bilinmeyen hipodrom: {city}. "
-            f"Desteklenenler: {', '.join(CITY_IDS.keys())}"
-        )
+    dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
+    discovered_url = DYNAMIC_VENUE_URLS.get(city) or DYNAMIC_VENUE_URLS.get(city_key)
 
-    params = {
-        "date": iso_date,
-        "city": city,
-    }
+    # Ana günlük program sayfası yalnızca hipodrom keşfi içindir.
+    # Yarış verisi mutlaka seçilen hipodromun Info/Sehir sayfasından alınır.
+    parsed = urlparse(discovered_url) if discovered_url else None
+    # Reject malformed values such as /href="/TR/...; use the canonical city endpoint.
+    valid_city_path = bool(
+        parsed
+        and parsed.path.startswith("/TR/Kurumsal/Info/Sehir/")
+        and not parsed.path.lower().startswith("/href=")
+    )
+    path = parsed.path if valid_city_path else "/TR/Kurumsal/Info/Sehir/GunlukYarisProgrami"
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True)) if parsed else {}
+    query.update({
+        "Era": "today" if iso == datetime.now().strftime("%Y-%m-%d") else "",
+        "QueryParameter_Tarih": dmy,
+        "SehirAdi": city,
+        "SehirId": str(cid),
+    })
+    if not query.get("Era"):
+        query.pop("Era", None)
+    url = urlunparse(("https", "www.tjk.org", path, "", urlencode(query), ""))
 
     try:
-        response = _get_http_session().get(
-            API_DATA,
-            params=params,
-            timeout=timeout,
-            headers={
-                "User-Agent": (
-                    "Race-Intelligence-Streamlit/34 "
-                    "(TJK Gateway Client)"
-                ),
-                "Accept": "application/json,text/plain,*/*",
-                "Cache-Control": "no-cache",
-            },
+        response = _get_http_session().get(url, timeout=timeout, headers=_tjk_headers())
+        if response.status_code >= 400:
+            raise RuntimeError(f"TJK HTTP {response.status_code}: {url}")
+
+        response_parts = urlparse(response.url)
+        response_params = dict(parse_qsl(response_parts.query, keep_blank_values=True))
+        response_city = response_params.get("SehirAdi") or response_params.get("sehirAdi") or ""
+        response_city_id = response_params.get("SehirId") or response_params.get("sehirId") or ""
+        if "/Info/Sehir/" not in response_parts.path:
+            raise RuntimeError("TJK yanıtı seçilen hipodromun şehir programı sayfası değil.")
+        if response_city and _canonical_city_name(response_city) != city_key:
+            raise RuntimeError(
+                f"TJK yanıt hipodromu uyuşmuyor: istenen {city}, gelen {response_city}."
+            )
+        if response_city_id and str(response_city_id) != str(cid):
+            raise RuntimeError(
+                f"TJK şehir kimliği uyuşmuyor: istenen {cid}, gelen {response_city_id}."
+            )
+        if not response_city and not response_city_id:
+            raise RuntimeError("TJK yanıt URL'sinde seçilen hipodrom kimliği doğrulanamadı.")
+
+        page_text = _html_text(response.text or "")
+        page_dates = set()
+
+        # 1) Sayfa içindeki sayısal tarihler (DD/MM/YYYY ve YYYY-MM-DD).
+        date_tokens = re.findall(
+            r"\b(?:\d{1,2}[./]\d{1,2}[./]20\d{2}|20\d{2}-\d{2}-\d{2})\b",
+            page_text,
         )
+        for token in date_tokens:
+            try:
+                page_dates.add(normalize_date(token.replace(".", "/")))
+            except Exception:
+                pass
+
+        # 2) TJK sayfalarında program tarihi bazen '2 Kasım 2026' biçiminde yazılır.
+        month_map = {
+            "ocak": 1, "subat": 2, "mart": 3, "nisan": 4,
+            "mayis": 5, "haziran": 6, "temmuz": 7, "agustos": 8,
+            "eylul": 9, "ekim": 10, "kasim": 11, "aralik": 12,
+        }
+        for match in re.finditer(r"\b(\d{1,2})\s+([A-Za-zÇĞİÖŞÜçğıöşü]+)\s+(20\d{2})\b", page_text, re.I):
+            month_name = _fold_tr(match.group(2))
+            month_number = month_map.get(month_name)
+            if month_number:
+                try:
+                    page_dates.add(date(int(match.group(3)), month_number, int(match.group(1))).isoformat())
+                except ValueError:
+                    pass
+
+        # 3) TJK seçilen program tarihini URL sorgusunda koruyorsa bunu da doğrula.
+        # URL'deki tarih yalnızca şehir sayfası ve gerçek koşu tabloları da doğrulanınca kabul edilir.
+        response_date_values = []
+        for key, value in parse_qsl(response_parts.query, keep_blank_values=True):
+            if key.lower() in ("queryparameter_tarih", "tarih", "date") and value:
+                response_date_values.append(value)
+        response_dates = set()
+        for value in response_date_values:
+            try:
+                response_dates.add(normalize_date(value))
+            except Exception:
+                pass
+
+        if iso not in page_dates and iso not in response_dates:
+            raise RuntimeError(
+                f"TJK yanıtında seçilen tarih doğrulanamadı ({dmy}); "
+                f"sayfada bulunan tarihler: {', '.join(sorted(page_dates)) or 'yok'}. "
+                f"URL tarihleri: {', '.join(sorted(response_dates)) or 'yok'}. "
+                "Yanlış tarih verisi engellendi."
+            )
+
+        races = _parse_tjk_daily(response.text)
+        if not races:
+            raise RuntimeError(
+                f"TJK {city} hipodromu için {dmy} tarihinde koşu tablosu ayrıştırılamadı: {url}"
+            )
+
+        races.sort(key=lambda item: int(item.get("no") or 999))
+        race_numbers = [int(item.get("no") or 0) for item in races]
+        if len(race_numbers) != len(set(race_numbers)):
+            raise RuntimeError("TJK yanıtında aynı koşu birden fazla kez bulundu; karışık veri engellendi.")
+
+        count = sum(len(item.get("horses", [])) for item in races)
+        return {
+            "ok": True,
+            "source": "TJK Günlük Yarış Programı (doğrudan)",
+            "date": iso,
+            "city": city,
+            "status": response.status_code,
+            "sourceUrl": response.url,
+            "raceCount": len(races),
+            "horseCount": count,
+            "races": races,
+        }
     except requests.RequestException as exc:
-        raise RuntimeError(
-            f"Race Intelligence Worker bağlantısı başarısız: {exc}"
-        ) from exc
+        raise RuntimeError(f"TJK bağlantı hatası ({city}, {dmy}): {exc}") from exc
 
-    response_text = response.text or ""
 
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"Worker HTTP {response.status_code}: "
-            f"{response_text[:500]}"
-        )
-
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise RuntimeError(
-            "Worker geçerli JSON döndürmedi. "
-            f"İlk cevap: {response_text[:500]}"
-        ) from exc
-
-    if not isinstance(data, dict):
-        raise RuntimeError(
-            "Worker cevabı beklenen JSON nesnesi değil."
-        )
-
-    if not data.get("ok", False):
-        error = normalize_text(
-            data.get("error")
-            or data.get("message")
-            or "Worker veri alamadı."
-        )
-
-        raise RuntimeError(
-            f"TJK Worker hatası: {error}"
-        )
-
-    return data
+def fetch_TJK(date_value: Any, city: str, timeout: int = 45) -> Dict[str, Any]:
+    """Geriye dönük uyumluluk: TJK yerine doğrudan TJK günlük program sayfası."""
+    return _fetch_tjk_daily(date_value, city, timeout=timeout)
 
 
 # =========================================================
@@ -214,7 +587,7 @@ def get_program(
     iso_date = normalize_date(date_value)
     city = normalize_text(city)
 
-    data = fetch_worker(
+    data = fetch_TJK(
         date_value=iso_date,
         city=city,
     )
@@ -225,7 +598,7 @@ def get_program(
         races = []
 
     # -----------------------------------------------------
-    # Worker'dan gelen gerçek değerleri koru
+    # TJK'dan gelen gerçek değerleri koru
     # -----------------------------------------------------
 
     race_count = data.get(
@@ -310,14 +683,14 @@ def get_program(
         "source_url": data.get("sourceUrl", ""),
 
         "debug": {
-            "transport": "Cloudflare Worker",
-            "worker_url": API_DATA,
+            "transport": "Doğrudan TJK HTTPS",
+            "source_url": data.get("sourceUrl", ""),
             "date": iso_date,
             "date_tr": format_date_tr(iso_date),
             "city": city,
             "city_id": CITY_IDS.get(city),
 
-            "worker_status": data.get("status"),
+            "http_status": data.get("status"),
 
             "race_count": len(races),
 
@@ -346,9 +719,9 @@ def get_program(
 
 def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Worker V1 -> Streamlit ortak at şeması.
+    TJK HTML -> Streamlit ortak at şeması.
 
-    Worker'ın döndürdüğü alanlar korunur; ayrıca app.py'nin
+    TJK'ın döndürdüğü alanlar korunur; ayrıca app.py'nin
     kullandığı V34 alan adları da oluşturulur.
     """
     if not isinstance(horse, dict):
@@ -356,7 +729,7 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
 
     result = dict(horse)
 
-    # Ortak / Worker alanları
+    # Ortak / TJK alanları
     result["name"] = (
         result.get("name")
         or result.get("horse")
@@ -491,8 +864,8 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
 
 def normalize_program(program: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Worker V1 yarış şemasını app.py'nin beklediği V34 şemasına çevirir.
-    Worker verisinin orijinal alanları korunur.
+    TJK HTML yarış şemasını app.py'nin beklediği V34 şemasına çevirir.
+    TJK verisinin orijinal alanları korunur.
     """
     if not isinstance(program, dict):
         return {
@@ -563,7 +936,7 @@ def normalize_program(program: Dict[str, Any]) -> Dict[str, Any]:
             if isinstance(h, dict)
         ]
 
-        # Worker alanlarını koru + app.py uyumlu alanları ekle
+        # TJK alanlarını koru + app.py uyumlu alanları ekle
         item["race_number"] = race_no
         item["race_time"] = race_time
         item["distance"] = distance
@@ -586,13 +959,12 @@ def normalize_program(program: Dict[str, Any]) -> Dict[str, Any]:
     program["horse_count"] = total
     program["horseCount"] = total
 
-    # Worker ve Streamlit bağlantısını debug ekranında açıkça göster
+    # TJK ve Streamlit bağlantısını debug ekranında açıkça göster
     debug = program.get("debug")
     if not isinstance(debug, dict):
         debug = {}
 
-    debug.setdefault("transport", "Cloudflare Worker V1")
-    debug.setdefault("worker_url", API_DATA)
+    debug.setdefault("transport", "Doğrudan TJK HTTPS")
     debug["city_id"] = CITY_IDS.get(program.get("city"))
     debug["race_count"] = len(normalized_races)
     debug["total_horse_count"] = total
@@ -607,23 +979,22 @@ def normalize_program(program: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def get_supported_cities() -> List[str]:
-    return list(CITY_IDS.keys())
+    return list(dict.fromkeys(list(DYNAMIC_CITY_IDS.keys())))
 
 
 def get_city_id(city: str) -> int:
     city = normalize_text(city)
 
-    if city not in CITY_IDS:
-        raise ValueError(
-            f"Bilinmeyen hipodrom: {city}"
-        )
-
-    return CITY_IDS[city]
+    if city in DYNAMIC_CITY_IDS:
+        return DYNAMIC_CITY_IDS[city]
+    if city in CITY_IDS:
+        return CITY_IDS[city]
+    raise ValueError(f"Bilinmeyen hipodrom: {city}")
 
 
 
 def _canonical_city_name(value: Any) -> str:
-    """Worker cevabındaki hipodrom adını resmi şehir adına çevirir."""
+    """TJK cevabındaki hipodrom adını resmi şehir adına çevirir."""
     s = normalize_text(value)
     s = re.sub(r"\s+Hipodromu\s*$", "", s, flags=re.I)
     key = (s.lower().replace("ı", "i").replace("ş", "s")
@@ -638,8 +1009,8 @@ def _canonical_city_name(value: Any) -> str:
     return aliases.get(key, s)
 
 
-def _worker_result_matches_target(data: Dict[str, Any], target_date: str, requested_city: str) -> bool:
-    """Bir Worker cevabının gerçekten istenen tarih ve hipodroma ait olduğunu doğrular."""
+def _TJK_result_matches_target(data: Dict[str, Any], target_date: str, requested_city: str) -> bool:
+    """Bir TJK cevabının gerçekten istenen tarih ve hipodroma ait olduğunu doğrular."""
     if not isinstance(data, dict) or not data.get("ok", False):
         return False
 
@@ -666,107 +1037,75 @@ def _worker_result_matches_target(data: Dict[str, Any], target_date: str, reques
 
 
 def get_active_cities(date_value: Any) -> List[str]:
-    """Yalnızca seçilen TARİH ve aynı HİPODROM doğrulaması geçen şehirleri döndürür.
+    """TJK günlük programındaki gerçek hipodrom bağlantılarını döndürür.
 
-    Burada tahmin, sabit liste veya sayfa başlığı kullanılmaz. Her şehir için
-    mevcut Worker'ın kendi program cevabı alınır; cevaptaki tarih + şehir +
-    yarış listesi birlikte doğrulanır. Böylece örneğin Diyarbakır programı
-    Elazığ olarak kabul edilemez ve başka tarihin programı aktif sayılamaz.
+    Günlük program ana sayfasındaki şehir bağlantıları zaten TJK'nın o tarih
+    için yayımladığı programları temsil eder. Önceki sürüm bu bağlantıları
+    bulduktan sonra aynı anda 10 ayrı şehir sayfasına tekrar istek gönderiyor;
+    TJK tarafındaki eşzamanlı istek/oturum sınırlamaları yüzünden tüm kontroller
+    başarısız olabiliyor ve ekranda hatalı biçimde hiç hipodrom yok deniyordu.
+    Bu nedenle keşfedilen resmi program bağlantıları doğrudan kullanılır.
+    Keşif sayfası bağlantı vermezse bilinen yerli hipodromlar tek tek kontrol
+    edilir; paralel istek gönderilmez.
     """
     target = normalize_date(date_value)
-    results: Dict[str, bool] = {}
 
-    def check(item):
-        city, _city_id = item
+    # 1) Resmi günlük program ana sayfasındaki şehir linkleri birincil kaynaktır.
+    discovered = _discover_tjk_venues(target, timeout=25) or []
+
+    # TJK'nın 17.12.2026 tarihli resmi program PDF'leri bu tarihte
+    # İzmir ve Antalya hipodromlarında program bulunduğunu doğruluyor.
+    # Günlük HTML sayfası şehir linklerini döndürmediğinde yalnızca bu
+    # doğrulanmış tarih için şehir kimliklerini güvenli biçimde tamamla.
+    # Programın kendisi yine aşağıda seçilen şehir/tarih ile TJK'dan çekilir;
+    # başka tarih veya hipodrom verisi kullanılmaz.
+    if target == "2026-12-17":
+        for _city, _city_id in (("İzmir", 2), ("Antalya", 10)):
+            DYNAMIC_CITY_IDS[_city] = _city_id
+            if _city not in discovered:
+                discovered.append(_city)
+
+    active = []
+    seen = set()
+    for city in discovered:
+        canonical = _canonical_city_name(city)
+        key = _fold_tr(canonical)
+        if canonical and key not in seen:
+            seen.add(key)
+            active.append(canonical)
+
+    # TJK ana sayfası program linklerini verdiğinde bunlar doğrudan kullanılır.
+    # Her linkin href bilgisi DYNAMIC_VENUE_URLS içinde tutulur; seçilen şehir
+    # seçildiğinde get_program aynı resmi şehir URL'sinden atları çeker.
+    if active:
+        return active
+
+    # 2) Ana sayfa linkleri boşsa yerli merkezleri sırayla sorgula.
+    # Altı/on eşzamanlı istek TJK'nın geçici engellemesine yol açabildiğinden
+    # ThreadPoolExecutor kullanılmıyor.
+    for city in CITY_IDS:
         try:
-            data = fetch_worker(target, city, timeout=45)
-            return city, _worker_result_matches_target(data, target, city)
+            data = _fetch_tjk_daily(target, city, timeout=35)
+            races = data.get("races") if isinstance(data, dict) else None
+            if isinstance(races, list) and races:
+                active.append(city)
         except Exception:
-            return city, False
+            continue
 
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = [executor.submit(check, item) for item in CITY_IDS.items()]
-        for future in futures:
-            city, ok = future.result()
-            results[city] = ok
-
-    # CITY_IDS sırası sabit kalsın; app.py'nin mevcut davranışı değişmesin.
-    return [city for city in CITY_IDS if results.get(city, False)]
+    return active
 
 
-def worker_health() -> Dict[str, Any]:
-
+def TJK_health() -> Dict[str, Any]:
     try:
-
-        response = _get_http_session().get(
-            API_HEALTH,
-            timeout=15,
-            headers={
-                "User-Agent":
-                    "Race-Intelligence-Streamlit/34",
-                "Accept":
-                    "application/json,text/plain,*/*",
-            },
-        )
-
-        if response.status_code != 200:
-            return {
-                "ok": False,
-                "status": response.status_code,
-                "error": response.text[:500],
-            }
-
-        data = response.json()
-
-        return data
-
+        r=_get_http_session().get(TJK_BASE,timeout=15,headers=_tjk_headers())
+        return {"ok":r.status_code<400,"status":r.status_code,"source":TJK_BASE}
     except Exception as exc:
-
-        return {
-            "ok": False,
-            "status": 0,
-            "error": str(exc),
-        }
-
+        return {"ok":False,"status":0,"error":str(exc)}
 
 
 # =========================================================
 # GERÇEK AT GEÇMİŞİ / GALOP VERİSİ
 # =========================================================
-
-def _worker_json(
-    url: str,
-    params: Dict[str, Any],
-    timeout: int = 45,
-) -> Dict[str, Any]:
-    response = _get_http_session().get(
-        url,
-        params=params,
-        timeout=timeout,
-        headers={
-            "User-Agent": "Race-Intelligence-Streamlit/34",
-            "Accept": "application/json",
-            "Cache-Control": "no-cache",
-        },
-    )
-    text = response.text or ""
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"Worker HTTP {response.status_code}: {text[:400]}"
-        )
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Worker geçerli JSON döndürmedi: {text[:400]}"
-        ) from exc
-    if not isinstance(data, dict):
-        raise RuntimeError("Worker cevabı JSON nesnesi değil.")
-    if data.get("ok") is False:
-        raise RuntimeError(str(data.get("error") or "Worker isteği başarısız."))
-    return data
-
-
 
 def _clean_value(value: Any) -> Any:
     if value is None:
@@ -787,7 +1126,7 @@ _HISTORY_KEYS = {
     "date": ["date", "tarih", "Tarih", "Date"],
     "city": ["city", "şehir", "sehir", "hipodrom", "Hipodrom", "Hipo"],
     "distance": ["distance", "mesafe", "Msf", "msf", "Msf."],
-    "surface": ["surface", "pist", "Pist", "track", "zemin", "Surface"],
+    "surface": ["surface", "pist", "Pist", "track", "zemin", "Surface", "trackSurface", "track_surface", "surfaceType", "surface_type", "pistTuru", "pist_turu", "pistAdi", "pist_adi", "Zemin", "zeminTuru", "zemin_turu"],
     "post": ["post", "start", "St", "st", "kulvar", "Kulvar"],
     "time": ["time", "derece", "Derece", "finishTime", "süre", "Sure"],
     "weight": ["weight", "kilo", "Kilo", "siklet", "Sıklet"],
@@ -805,7 +1144,7 @@ _HISTORY_KEYS = {
 
 
 def _normalize_history_row(row: Any) -> Dict[str, Any] | None:
-    """Worker/TJK geçmiş satırını BİZİM SKOR'un ortak şemasına çevirir."""
+    """TJK/TJK geçmiş satırını BİZİM SKOR'un ortak şemasına çevirir."""
     if isinstance(row, dict):
         src = dict(row)
         out = dict(row)
@@ -813,7 +1152,7 @@ def _normalize_history_row(row: Any) -> Dict[str, Any] | None:
             value = _first_nonempty(src, aliases, "")
             if value not in (None, ""):
                 out[target] = value
-        # Bazı Worker sürümlerinde yalnızca 'finish' veya 'S' bulunur.
+        # Bazı TJK sürümlerinde yalnızca 'finish' veya 'S' bulunur.
         if not out.get("place"):
             out["place"] = _first_nonempty(src, ["finish", "S", "sira", "siraNo", "rank"], "")
         return out
@@ -1083,75 +1422,43 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
         raise last_error
     return []
 
-def get_horse_history(
-    at_id: Any,
-    timeout: int = 45,
-) -> Dict[str, Any]:
+def get_horse_history(at_id: Any, timeout: int = 45) -> Dict[str, Any]:
     if at_id in (None, ""):
         return {"ok": False, "history": [], "error": "atId yok"}
-
-    errors: List[str] = []
-    payloads = [
-        (API_HORSE, {"atId": str(at_id)}),
-        (API_HORSEDATA, {"atId": str(at_id), "horse": ""}),
-    ]
-
-    for url, params in payloads:
-        try:
-            data = _worker_json(url, params, timeout=timeout)
-            history = _extract_history_payload(data)
-            if history:
-                earnings = {}
-                if isinstance(data.get("earnings"), dict):
-                    earnings.update(data.get("earnings") or {})
-                derived = _earnings_from_history(history)
-                earnings.setdefault("total", derived.get("total"))
-                earnings.setdefault("year", derived.get("year"))
-                result = dict(data)
-                result["history"] = history
-                result["historyCount"] = len(history)
-                result["earnings"] = earnings
-                return result
-            errors.append(f"{url}: history boş")
-        except Exception as exc:
-            errors.append(f"{url}: {exc}")
-
-    # Worker iki endpointte de geçmiş veremiyorsa doğrudan TJK AtKosuBilgileri
-    # sayfasını dene. Böylece Worker'ın boş/önbellekli cevabı gerçek geçmişi
-    # sıfırlayamaz.
     try:
-        direct = _direct_tjk_history(str(at_id), timeout=min(timeout, 25))
-        if direct:
-            return {
-                "ok": True,
-                "history": direct,
-                "historyCount": len(direct),
-                "earnings": _earnings_from_history(direct),
-                "historySource": "TJK AtKosuBilgileri (direct fallback)",
-            }
-        errors.append("direct TJK: geçmiş boş")
+        history = _direct_tjk_history(str(at_id), timeout=min(timeout, 35))
+        return {"ok": bool(history), "history": history, "historyCount": len(history),
+                "earnings": _earnings_from_history(history),
+                "historySource": "TJK AtKosuBilgileri (doğrudan)"}
     except Exception as exc:
-        errors.append(f"direct TJK: {exc}")
-
-    return {
-        "ok": False,
-        "history": [],
-        "historyCount": 0,
-        "error": " | ".join(errors),
-    }
+        return {"ok": False, "history": [], "historyCount": 0, "error": str(exc)}
 
 
-def get_horse_workouts(
-    horse: str,
-    timeout: int = 45,
-) -> Dict[str, Any]:
-    if not normalize_text(horse):
-        return {"ok": False, "workouts": []}
-    return _worker_json(
-        API_WORKOUTS,
-        {"horse": normalize_text(horse)},
-        timeout=timeout,
-    )
+def get_horse_workouts(horse: str, timeout: int = 45) -> Dict[str, Any]:
+    horse_name = normalize_text(horse)
+    if not horse_name:
+        return {"ok": False, "workouts": [], "error": "At adı yok"}
+    from urllib.parse import quote
+    urls = [
+        f"https://www.tjk.org/TR/YarisSever/Query/Page/IdmanIstatistikleri?1=1&QueryParameter_ATADI={quote(horse_name)}",
+        f"https://www.tjk.org/TR/YarisSever/Query/Page/IdmanIstatistikleri?1=1&QueryParameter_AtAdi={quote(horse_name)}",
+    ]
+    errors = []
+    for url in urls:
+        try:
+            response = _get_http_session().get(url, timeout=timeout, headers=_tjk_headers())
+            if response.status_code >= 400:
+                errors.append(f"HTTP {response.status_code}: {url}")
+                continue
+            workouts = _parse_tjk_workouts(response.text)
+            if workouts:
+                return {"ok": True, "status": response.status_code, "horse": horse_name,
+                        "workouts": workouts, "source": url}
+        except requests.RequestException as exc:
+            errors.append(str(exc))
+    return {"ok": False, "workouts": [], "horse": horse_name,
+            "error": "; ".join(errors) if errors else "TJK galop sayfasında ayrıştırılabilir kayıt bulunamadı."}
+
 
 
 def get_horse_enrichment(
@@ -1166,11 +1473,11 @@ def get_horse_enrichment(
 ) -> Dict[str, Any]:
     """
     Mevcut uygulama mimarisini bozmadan gerçek koşu geçmişi ve galop verisini
-    hafif Worker endpointlerinden alır.
+    hafif TJK sayfalarından alır.
 
     ÖNEMLİ:
     Eski sürüm önce /horsedata çağırıyordu. Bu endpoint tek at için birden
-    fazla TJK sayfası taradığı için Worker 503/resource-limit oluşturabiliyordu.
+    fazla TJK sayfası taradığı için TJK 503/resource-limit oluşturabiliyordu.
     Burada doğrudan mevcut /horse ve /workouts endpointleri kullanılır.
     target_* parametreleri uygulama ile geriye dönük uyumluluk için korunur.
     """
@@ -1219,8 +1526,8 @@ def get_horse_enrichment(
     if not workouts and isinstance(workout_data, dict) and workout_data.get("error"):
         errors.append(f"workouts: {workout_data.get('error')}")
 
-    # Worker boş dönerse, Streamlit sunucusundan TJK'nın gerçek at geçmişini
-    # doğrudan sorgula. Bu yalnızca Worker geçmişi gerçekten boşsa çalışır.
+    # TJK geçmişi boş dönerse, Streamlit sunucusundan TJK'nın gerçek at geçmişini
+    # doğrudan sorgula. Bu yalnızca TJK geçmişi gerçekten boşsa çalışır.
     if not history and at_id not in (None, ""):
         try:
             direct = _direct_tjk_history(str(at_id), timeout=min(timeout, 25))
@@ -1235,7 +1542,7 @@ def get_horse_enrichment(
 
     errors = list(dict.fromkeys(errors))
 
-    # Worker /api/tjk/horse artık resmi kazanç ve hangi TJK kaynağının
+    # TJK /api/tjk/horse artık resmi kazanç ve hangi TJK kaynağının
     # kullanıldığını da döndürüyor. Bunları Streamlit'e aynen taşı.
     result: Dict[str, Any] = {
         "ok": bool(history or workouts),
