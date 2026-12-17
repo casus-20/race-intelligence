@@ -1251,6 +1251,13 @@ def enrich_race_horses(
         item["_enrichment_error"] = str(data.get("error") or retry_note or "-") if isinstance(data, dict) else (retry_note or "-")
         if isinstance(data, dict) and data.get("historySource"):
             item["_history_source"] = data.get("historySource")
+        if isinstance(data, dict):
+            # Worker'ın gerçek TJK sorgu denemelerini sakla; boş veri halinde
+            # hangi endpointin/ayrıştırıcının başarısız olduğu görülebilsin.
+            item["_history_attempts"] = data.get("historyAttempts", [])
+            item["_workout_attempts"] = data.get("workoutAttempts", [])
+            item["_history_status"] = data.get("historyStatus")
+            item["_workout_status"] = data.get("workoutStatus")
 
         if isinstance(data, dict):
             for key in (
@@ -4254,7 +4261,11 @@ else:
                         "AtId": _h.get("_at_id") or _h.get("atId") or "-",
                         "Geçmiş": len(_h.get("_history", []) or []),
                         "Galop": len(_h.get("_workouts", []) or []),
-                        "Hata": str(_h.get("_enrichment_error") or "-")[:180],
+                        "Geçmiş HTTP": _h.get("_history_status") or "-",
+                        "Galop HTTP": _h.get("_workout_status") or "-",
+                        "Geçmiş deneme": len(_h.get("_history_attempts", []) or []),
+                        "Galop deneme": len(_h.get("_workout_attempts", []) or []),
+                        "Hata": str(_h.get("_enrichment_error") or "-")[:300],
                     })
                 with st.expander("🔧 GERÇEK VERİ TEKNİK DURUMU", expanded=True):
                     st.dataframe(debug_rows, use_container_width=True, hide_index=True)
