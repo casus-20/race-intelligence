@@ -1207,12 +1207,23 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
                 if count_match:
                     total_count = int(count_match.group(1))
                     shown_count = int(count_match.group(2))
-                    if len(parsed) != shown_count or shown_count < total_count:
-                        last_error = RuntimeError(
-                            f"TJK geçmişi eksik: sayfa {shown_count}/{total_count} kayıt bildiriyor, "
-                            f"{len(parsed)} satır ayrıştırıldı. Eksik veri analizde kullanılmadı."
+                    # TJK bazı atlarda ilk sayfayı gösterip kalan kayıtları
+                    # sayfalama/AJAX ile yükler. Önceki kod toplam > gösterilen
+                    # olduğunda ayrıştırılmış satırların tamamını çöpe atıyordu;
+                    # bu yüzden bu atların geçmişi sıfır görünüyordu. Mevcut
+                    # gerçek satırları koru ve eksik olma durumunu metadata ile
+                    # bildir. Böylece veri kaybolmaz ve eksiklik gizlenmez.
+                    parsed_count = len(parsed)
+                    for item in parsed:
+                        item["_pageShownCount"] = shown_count
+                        item["_totalHistoryCount"] = total_count
+                        item["_historyPartial"] = bool(
+                            shown_count < total_count or parsed_count < shown_count
                         )
-                        continue
+                    if parsed_count < shown_count:
+                        last_error = RuntimeError(
+                            f"TJK {shown_count} kayıt gösterdi; {parsed_count} satır ayrıştırıldı."
+                        )
                 return parsed
             last_error = RuntimeError("TJK geçmiş tablosu bulundu ancak yarış satırı ayrıştırılamadı")
         except Exception as exc:
@@ -1238,8 +1249,14 @@ def get_horse_history(at_id: Any, timeout: int = 45) -> Dict[str, Any]:
                 "error": "TJK AtKosuBilgileri sayfası açıldı ancak geçmiş koşu satırı bulunamadı.",
                 "historySource": "TJK AtKosuBilgileri (açık sayfa)", "atId": str(at_id),
             }
+        partial_rows = [r for r in history if isinstance(r, dict) and r.get("_historyPartial")]
         result = {
             "ok": True, "history": history, "historyCount": len(history),
+            "historyComplete": not bool(partial_rows),
+            "historyReportedTotal": max(
+                [int(r.get("_totalHistoryCount", len(history)) or len(history)) for r in partial_rows]
+                or [len(history)]
+            ),
             "earnings": _earnings_from_history(history),
             "historySource": "TJK AtKosuBilgileri (açık sayfa)",
             "atId": str(at_id),
