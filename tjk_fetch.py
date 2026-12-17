@@ -355,8 +355,13 @@ def _discover_tjk_venues(date_value, timeout=25):
 
     iso = normalize_date(date_value)
     dmy = datetime.strptime(iso, "%Y-%m-%d").strftime("%d/%m/%Y")
-    main_url = f"{TJK_BASE}/TR/Kurumsal/Info/Page/GunlukYarisProgrami"
-    urls = [main_url + "?QueryParameter_Tarih=" + quote(dmy)]
+    # TJK'nın şehir sekmeleri artık Info/Data endpoint'inde sunuluyor.
+    # Info/Page ana görünüm; şehir linklerinin kaynağı değildir.
+    main_url = f"{TJK_BASE}/TR/YarisSever/Info/Data/GunlukYarisProgrami"
+    urls = [
+        main_url + "?QueryParameter_Tarih=" + quote(dmy),
+        f"{TJK_BASE}/TR/YarisSever/Info/Page/GunlukYarisProgrami?QueryParameter_Tarih=" + quote(dmy),
+    ]
     found = {}
     errors = []
 
@@ -443,10 +448,10 @@ def _fetch_tjk_daily(date_value, city, timeout=45):
     # TJK'nın web arayüzünde kullanılan Page endpoint'i birincil kaynaktır.
     # Sehir endpoint'i yalnızca alternatif olarak denenir.
     paths = [
-        "/TR/YarisSever/Info/Page/GunlukYarisProgrami",
+        # TJK şehir sekmelerinin gerçek hedefi: seçili hipodrom sayfası.
         "/TR/YarisSever/Info/Sehir/GunlukYarisProgrami",
-        "/TR/Kurumsal/Info/Page/GunlukYarisProgrami",
-        "/TR/Kurumsal/Info/Sehir/GunlukYarisProgrami",
+        # Bazı sürümlerde Page endpoint'i şehir parametrelerini de kabul ediyor.
+        "/TR/YarisSever/Info/Page/GunlukYarisProgrami",
     ]
     last_error = None
     for path in paths:
