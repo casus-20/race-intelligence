@@ -9,6 +9,7 @@ from typing import Any, Dict, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from tjk_fetch import get_program, get_horse_enrichment, get_active_cities
+import tjk_fetch as _tjk_mod
 
 # BİZİM SKOR: Uygulama ile aynı klasördeki sabit 5 bileşenli motoru
 # zorunlu olarak yükle. Böylece Streamlit ortamında eski/başka bir
@@ -3511,6 +3512,16 @@ if not active_cities:
     st.info(
         "TJK doğrudan bağlantısından bu tarih için hipodrom listesi alınamadı. Tarihi ve TJK bağlantı durumunu kontrol edin."
     )
+    _why = _tjk_mod.LAST_DISCOVERY_ERROR.get("message")
+    if _why:
+        st.error(f"Teknik neden: {_why}")
+    _wait = _tjk_mod._cooldown_remaining()
+    if _wait:
+        st.warning(
+            f"TJK bu sunucunun IP adresini geçici olarak sınırladı (HTTP 429). "
+            f"Yaklaşık {_wait // 60 + 1} dakika sonra sayfayı yenileyin. "
+            "Bu sürede TJK'ya yeni istek gönderilmez, böylece engel uzamaz."
+        )
     st.stop()
 
 if st.session_state.loaded_city in active_cities:
