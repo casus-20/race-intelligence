@@ -8,7 +8,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from tjk_fetch import get_program, get_horse_enrichment, get_active_cities as get_tjk_active_cities
+from tjk_fetch import get_program, get_horse_enrichment, get_active_cities
 
 # BİZİM SKOR: Uygulama ile aynı klasördeki sabit 5 bileşenli motoru
 # zorunlu olarak yükle. Böylece Streamlit ortamında eski/başka bir
@@ -673,7 +673,7 @@ def load_active_cities(selected_date: date) -> List[str]:
     bekleme kontrolü tjk_fetch içindeki ortak doğrudan-TJK katmanındadır.
     """
     try:
-        active = get_tjk_active_cities(selected_date)
+        active = get_active_cities(selected_date)
     except Exception as exc:
         st.session_state["_active_cities_error"] = str(exc)
         return []
