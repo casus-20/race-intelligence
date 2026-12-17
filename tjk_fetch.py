@@ -1,5 +1,6 @@
 import requests
 import re
+import logging
 from datetime import date, datetime
 from typing import Any, Dict, List
 from concurrent.futures import ThreadPoolExecutor
@@ -129,6 +130,7 @@ def format_date_tr(value: Any) -> str:
 TJK_BASE = "https://www.tjk.org"
 DYNAMIC_CITY_IDS = {}
 DYNAMIC_VENUE_URLS = {}
+_TJK_LOG = logging.getLogger("race_intelligence.tjk")
 
 def _tjk_headers():
     return {"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36",
@@ -358,9 +360,10 @@ def _discover_tjk_venues(date_value, timeout=25):
     # TJK'nın şehir sekmeleri artık Info/Data endpoint'inde sunuluyor.
     # Info/Page ana görünüm; şehir linklerinin kaynağı değildir.
     main_url = f"{TJK_BASE}/TR/YarisSever/Info/Data/GunlukYarisProgrami"
+    era = "&Era=today" if iso == datetime.now().strftime("%Y-%m-%d") else ""
     urls = [
-        main_url + "?QueryParameter_Tarih=" + quote(dmy),
-        f"{TJK_BASE}/TR/YarisSever/Info/Page/GunlukYarisProgrami?QueryParameter_Tarih=" + quote(dmy),
+        main_url + "?QueryParameter_Tarih=" + quote(dmy) + era,
+        f"{TJK_BASE}/TR/YarisSever/Info/Page/GunlukYarisProgrami?QueryParameter_Tarih=" + quote(dmy) + era,
     ]
     found = {}
     errors = []
@@ -368,8 +371,11 @@ def _discover_tjk_venues(date_value, timeout=25):
     for page_url in urls:
         try:
             response = _get_http_session().get(page_url, timeout=timeout, headers=_tjk_headers())
+            _TJK_LOG.warning("[TJK_DISCOVERY] status=%s final_url=%s bytes=%s content_type=%s",
+                             response.status_code, response.url, len(response.content),
+                             response.headers.get("content-type", ""))
             if response.status_code >= 400:
-                errors.append(f"HTTP {response.status_code}: {page_url}")
+                errors.append(f"HTTP {response.status_code}: {response.url}")
                 continue
             html = response.text or ""
             # Önce gerçek anchor bağlantılarını standart kütüphane ile oku.
@@ -413,11 +419,16 @@ def _discover_tjk_venues(date_value, timeout=25):
                 key = _canonical_city_name(name)
                 found[key] = {"id": cid, "url": absolute}
 
+            _TJK_LOG.warning("[TJK_DISCOVERY] parsed_candidate_count=%s known_venues=%s",
+                             len(candidates), list(found.keys()))
             if found:
                 break
         except Exception as exc:
-            errors.append(str(exc))
+            errors.append(f"{page_url}: {type(exc).__name__}: {exc}")
+            _TJK_LOG.exception("[TJK_DISCOVERY] request/parse failed url=%s", page_url)
 
+    if not found:
+        _TJK_LOG.error("[TJK_DISCOVERY] no venue links found; errors=%s", errors)
     DYNAMIC_CITY_IDS.clear()
     DYNAMIC_CITY_IDS.update({name: item["id"] for name, item in found.items()})
     DYNAMIC_VENUE_URLS.clear()
@@ -460,6 +471,9 @@ def _fetch_tjk_daily(date_value, city, timeout=45):
             response = _get_http_session().get(
                 url, timeout=timeout, headers=_tjk_headers()
             )
+            _TJK_LOG.warning("[TJK_DAILY] city=%s city_id=%s status=%s final_url=%s bytes=%s content_type=%s",
+                             city, cid, response.status_code, response.url, len(response.content),
+                             response.headers.get("content-type", ""))
             if response.status_code >= 400:
                 last_error = f"TJK HTTP {response.status_code}: {response.url}"
                 continue
@@ -497,6 +511,11 @@ def _fetch_tjk_daily(date_value, city, timeout=45):
             races = _parse_tjk_daily(response.text)
             if not races:
                 last_error = f"TJK {city} için {dmy} tarihinde koşu tablosu bulunamadı: {response.url}"
+                _TJK_LOG.error("[TJK_DAILY] no races parsed city=%s url=%s title=%s body_preview=%r",
+                               city, response.url,
+                               re.search(r"<title[^>]*>(.*?)</title>", response.text or "", re.I | re.S).group(1)[:180]
+                               if re.search(r"<title[^>]*>(.*?)</title>", response.text or "", re.I | re.S) else "",
+                               _html_text((response.text or "")[:700]))
                 continue
 
             races.sort(key=lambda item: int(item.get("no") or 999))
@@ -513,8 +532,10 @@ def _fetch_tjk_daily(date_value, city, timeout=45):
                 "races": races,
             }
         except requests.RequestException as exc:
-            last_error = f"TJK bağlantı hatası ({city}, {dmy}): {exc}"
+            last_error = f"TJK bağlantı hatası ({city}, {dmy}): {type(exc).__name__}: {exc}"
+            _TJK_LOG.exception("[TJK_DAILY] network error city=%s url=%s", city, url)
 
+    _TJK_LOG.error("[TJK_DAILY] failed city=%s date=%s reason=%s", city, dmy, last_error)
     raise RuntimeError(last_error or f"TJK {city} için {dmy} programı alınamadı.")
 
 
@@ -988,13 +1009,13 @@ def get_active_cities(date_value: Any) -> List[str]:
     """Seçilen tarihte gerçekten programı bulunan yerli hipodromları TJK'dan bulur."""
     target = normalize_date(date_value)
     active = []
-    # Önce resmi günlük program sayfasındaki bağlantıları dene.
+    _TJK_LOG.warning("[TJK_CITIES] start target_date=%s", target)
     try:
         discovered = _discover_tjk_venues(target, timeout=25) or []
-    except Exception:
+    except Exception as exc:
         discovered = []
+        _TJK_LOG.exception("[TJK_CITIES] venue discovery failed: %s", exc)
 
-    # Keşfedilen şehirler ve bilinen merkezler birleştirilir; her şehir bir kez sorgulanır.
     candidates = []
     seen = set()
     for city in list(discovered) + list(CITY_IDS.keys()):
@@ -1004,14 +1025,20 @@ def get_active_cities(date_value: Any) -> List[str]:
             seen.add(key)
             candidates.append(canonical)
 
+    _TJK_LOG.warning("[TJK_CITIES] discovered=%s candidates=%s", discovered, candidates)
     for city in candidates:
         try:
             data = _fetch_tjk_daily(target, city, timeout=30)
             if isinstance(data, dict) and data.get("races"):
                 active.append(city)
-        except Exception:
-            continue
+                _TJK_LOG.warning("[TJK_CITIES] ACTIVE city=%s races=%s horses=%s",
+                                 city, data.get("raceCount"), data.get("horseCount"))
+            else:
+                _TJK_LOG.warning("[TJK_CITIES] EMPTY city=%s result=%r", city, data)
+        except Exception as exc:
+            _TJK_LOG.error("[TJK_CITIES] city_failed city=%s reason=%s", city, exc)
 
+    _TJK_LOG.warning("[TJK_CITIES] finished target_date=%s active=%s", target, active)
     return active
 
 
