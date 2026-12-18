@@ -2327,12 +2327,23 @@ def _rating_row_value(row: Dict[str, Any], keys: List[str]) -> Any:
 
 
 def _rating_row_date(row: Dict[str, Any]) -> date | None:
-    return _rating_parse_date(_rating_row_value(row, [
-        "date", "tarih", "Tarih", "raceDate", "race_date", "kosuTarihi",
+    """Önce yarış satırının kendi tarihini oku; iç içe başka tarihe düşme."""
+    date_keys = (
+        "date", "tarih", "raceDate", "race_date", "kosuTarihi",
         "race_date_local", "runDate", "run_date", "kosuTarihiLocal",
         "startDate", "start_date", "raceDay", "race_day", "yarisTarihi",
-        "yaris_tarihi", "eventDate", "event_date"
-    ]))
+        "yaris_tarihi", "eventDate", "event_date",
+    )
+    if isinstance(row, dict):
+        # Satırın doğrudan tarih alanı, iç içe nesnelerdeki başka tarihlerden
+        # (ör. program/çekilme/son güncelleme tarihi) daima önceliklidir.
+        direct = {str(k).casefold(): v for k, v in row.items()}
+        for key in date_keys:
+            value = direct.get(key.casefold())
+            parsed = _rating_parse_date(value)
+            if parsed is not None:
+                return parsed
+    return _rating_parse_date(_rating_row_value(row, list(date_keys)))
 
 
 def _rating_history_before_target(
@@ -2345,30 +2356,34 @@ def _rating_history_before_target(
         return []
 
     target_dt = _rating_parse_date(target_date) if target_date is not None else None
-    out = []
+    dated_rows = []
+    seen_races = set()
     for row in history:
         if not isinstance(row, dict):
             continue
-        if target_dt is None:
-            out.append(row)
+        row_dt = _rating_row_date(row)
+        # Tarihi çözülemeyen kayıt ve hedef koşu günü/sonrası kesinlikle alınmaz.
+        if row_dt is None or (target_dt is not None and row_dt >= target_dt):
             continue
-        row_dt = _rating_parse_date(_history_value(row, [
-            "date", "tarih", "Tarih", "raceDate", "race_date", "kosuTarihi",
-            "race_date_local", "runDate", "run_date", "kosuTarihiLocal",
-            "startDate", "start_date", "raceDay", "race_day", "yarisTarihi",
-            "yaris_tarihi", "kosuTarihiLocal", "eventDate", "event_date"
-        ]))
-        # Tarih çözülemeyen kayıt, veri sızıntısını önlemek için kullanılmaz.
-        if row_dt is not None and row_dt < target_dt:
-            out.append(row)
 
-    # En yeni geçmiş yarış ilk sırada olmalı; TJK tarih metinlerini
-    # alfabetik değil gerçek takvim tarihi olarak karşılaştır.
-    out.sort(
-        key=lambda row: (_rating_row_date(row) is not None, _rating_row_date(row) or date.min),
-        reverse=True,
-    )
-    return out
+        # Aynı TJK koşusu birden fazla sayfadan/cache kaydından geldiyse
+        # Son 6 içinde iki kez sayılmasını önle.
+        race_key = (
+            row_dt,
+            str(_history_value(row, ["city", "sehir", "şehir", "hipodrom"]) or "").strip().casefold(),
+            str(_history_value(row, ["raceNo", "kosuNo", "K. No", "koşu no"]) or "").strip(),
+            str(_history_value(row, ["distance", "mesafe", "Msf"]) or "").strip(),
+            str(_history_value(row, ["surface", "pist", "Pist"]) or "").strip().casefold(),
+            str(_history_value(row, ["raceName", "race_name", "kosu", "Koşu"]) or "").strip().casefold(),
+        )
+        if race_key in seen_races:
+            continue
+        seen_races.add(race_key)
+        dated_rows.append((row_dt, row))
+
+    # Tarih metni değil gerçek date nesnesi ile en yeni -> en eski.
+    dated_rows.sort(key=lambda item: item[0], reverse=True)
+    return [row for _, row in dated_rows]
 
 def _rating_surface(value: Any) -> str:
     try:
