@@ -2134,11 +2134,11 @@ def _history_class_text(row: Dict[str, Any]) -> str:
 # kayıtlar hiçbir faktöre giremez.
 #
 # Ana ağırlıklar:
-#   Ortak rakip + kilo farkı  %35
-#   Kilo uyumu               %5
-#   Güncel form              %25
+#   Ortak rakip + kilo farkı  %25
+#   Kilo uyumu               %15
+#   Güncel form              %20
 #   Pist / mesafe            %15
-#   Sınıf uyumu              %20
+#   Sınıf uyumu              %25
 #
 # REYTİNG yalnızca tanımlı beş bileşeni kullanır.
 # Kalan bileşenlerin ağırlıkları, mevcut veri bulunurluğuna göre normalize edilir.
@@ -2146,11 +2146,11 @@ def _history_class_text(row: Dict[str, Any]) -> str:
 # ============================================================
 
 _RATING_WEIGHTS = {
-    "Ortak Rakip + Kilo": 0.35,
-    "Kilo Uyumu": 0.05,
-    "Güncel Form": 0.25,
+    "Ortak Rakip + Kilo": 0.25,
+    "Kilo Uyumu": 0.15,
+    "Güncel Form": 0.20,
     "Pist / Mesafe": 0.15,
-    "Sınıf Uyumu": 0.20,
+    "Sınıf Uyumu": 0.25,
 }
 
 _RATING_FORM_WEIGHTS = (0.30, 0.22, 0.17, 0.13, 0.10, 0.08)
@@ -3417,15 +3417,13 @@ def calculate_guncel_sinif(
     target_race: Dict[str, Any],
     max_races: int = 5,
 ) -> Dict[str, Any]:
-    """GÜNCEL SINIF farkını hedef koşu tarihinden önceki yarışlardan hesaplar.
+    """GÜNCEL SINIF değerini geçmiş yarışlar ve hedef koşu sınıfı farkıyla hesaplar.
 
     1) Yalnızca row_date < target_date olan geçmiş yarışlar kullanılır.
-    2) Bu geçmiş yarışlardan ağırlıklı GÜNCEL SINIF puanı hesaplanır.
-    3) Hedef koşunun sınıf puanı yalnızca bilgi amacıyla hesaplanır.
-    4) Gösterilen sonuç doğrudan hesaplanan GÜNCEL SINIF puanıdır.
-       Hedef koşu sınıfıyla fark alınmaz; +5/-5 ekleme-çıkarma uygulanmaz.
-    Tarihi doğrulanamayan geçmiş kayıtları güvenli tarafta kalmak için
-    hesaba dahil edilmez; böylece hedef koşunun sonucu geçmişe sızmaz.
+    2) Bu geçmiş yarışlardan mevcut ağırlıklarla GÜNCEL SINIF puanı hesaplanır.
+    3) Hedef koşunun sınıf puanı, geçmişten hesaplanan puandan çıkarılır.
+    4) Fark aynı GÜNCEL SINIF sütununda gösterilir.
+    Tarihi doğrulanamayan geçmiş kayıtları hesaba dahil edilmez.
     """
     history = horse.get("_history", [])
     if not isinstance(history, list):
@@ -3487,13 +3485,17 @@ def calculate_guncel_sinif(
     if race_class_score is None:
         race_class_score = 50.0
 
-    # Kullanıcının istediği nihai davranış: doğrudan hesaplanan güncel sınıfı göster.
-    # Hedef koşu sınıfından çıkarma/toplama ve +5/-5 fark gösterimi yoktur.
+    # Bugünkü koşunun sınıf puanını, geçmişten hesaplanan GÜNCEL SINIF'tan çıkar.
+    # score alanı mevcut ham hesaplamayı korur; tabloda difference/display gösterilir.
+    race_class_score = round(float(race_class_score), 1)
+    difference = round(current_class - race_class_score, 1)
+    display = f"{difference:+g}" if difference > 0 else f"{difference:g}"
+
     return {
         "score": current_class,
-        "race_class_score": round(float(race_class_score), 1),
-        "difference": current_class,
-        "display": f"{current_class:g}",
+        "race_class_score": race_class_score,
+        "difference": difference,
+        "display": display,
         "race_class": race_class_text,
         "history_count": len(parsed),
     }
@@ -5552,6 +5554,7 @@ else:
             // ------------------------------------------------------------
             else if (field === 'GÜNCEL SINIF') {
                 if (value < 0) {
+                    fg = '#ff0000';
                     const neg = values.filter(function(x){ return x < 0; }).sort(function(a,b){ return b-a; });
                     const pos = values.filter(function(x){ return x > 0; }).sort(function(a,b){ return a-b; });
                     const rankNearZero = neg.indexOf(value) + 1;
@@ -5580,6 +5583,7 @@ else:
                         fg = '#111111';
                     }
                 } else if (value > 0) {
+                    fg = '#ffffff';
                     const pos = values.filter(function(x){ return x > 0; }).sort(function(a,b){ return a-b; });
                     const rankLow = pos.indexOf(value) + 1;
                     const rankHigh = pos.slice().sort(function(a,b){ return b-a; }).indexOf(value) + 1;
@@ -5603,6 +5607,10 @@ else:
                     border = '#d6a900';
                     fg = '#111111';
                 }
+                // Son yazı rengi kuralı: negatif kırmızı, pozitif beyaz, sıfır normal.
+                if (value < 0) fg = '#ff0000';
+                else if (value > 0) fg = '#ffffff';
+                else fg = '#111111';
             }
 
             // REYTİNG, BİZİM SKOR ile aynı renk sıralamasını kullanır:
