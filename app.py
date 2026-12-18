@@ -1647,6 +1647,57 @@ def _normalize_surface_for_table(value: Any) -> str:
     return ""
 
 
+def _last_six_form_and_surfaces(horse: Dict[str, Any], target_date: Any = None) -> tuple[str, str]:
+    """Son 6 yarış sonucunu ve pist renklerini aynı gerçek TJK kayıtlarından üretir.
+
+    Program JSON'undaki SON6Y alanı ile geçmiş tablosunun sırası/boş kayıtları
+    farklı olabildiğinden, rakam ve renk ayrı kaynaklardan eşleştirilmez.
+    Yalnızca hedef tarihten önceki yarışlar kullanılır.
+    """
+    history = _rating_history_before_target(horse, target_date)
+    digits = []
+    surfaces = []
+
+    for row in history:
+        if not isinstance(row, dict):
+            continue
+
+        result = _history_value(row, [
+            "place", "finish", "finishPosition", "finish_position",
+            "position", "rank", "sira", "siraNo", "sonuc", "result", "S",
+        ])
+        result_text = str(result or "").strip()
+        if not result_text or result_text in {"-", "—", "–"}:
+            continue
+
+        # TJK sonuç hücresinde derece sayısal değilse (örn. derecesiz/çekildi)
+        # X göster; 0 gibi gerçek sayısal sonuçları aynen koru.
+        match = re.search(r"\\d+", result_text)
+        digit = match.group(0) if match else "X"
+        digits.append(digit)
+
+        surface = _normalize_surface_for_table(_history_value(row, [
+            "surface", "pist", "Pist", "Surface", "trackSurface",
+            "track_surface", "surfaceType", "surface_type", "track",
+            "trackType", "track_type", "zemin", "Zemin", "pistTuru",
+            "pist_turu", "PistTuru", "surfaceName", "surface_name",
+            "pistAdi", "pist_adi", "zeminTuru", "zemin_turu",
+        ]))
+        surfaces.append(surface)
+
+        if len(digits) >= 6:
+            break
+
+    if not digits:
+        # Geçmiş kaydı yoksa programın resmi SON6Y değerini koru; fakat
+        # karşılığı doğrulanamayan renkleri üretme.
+        official = get_horse_form(horse)
+        official_digits = "".join(re.findall(r"[0-9Xx]", official))
+        return (official_digits[:6] if official_digits else "-"), ""
+
+    return "".join(digits), "|".join(surfaces)
+
+
 def _last_six_surface_data(horse: Dict[str, Any], target_date: Any = None) -> str:
     """Ana tabloda Son 6 Y. rakamlarının pist türünü taşıyan gizli veri."""
     history = horse.get("_history", [])
@@ -4460,8 +4511,7 @@ else:
         if not isinstance(horse, dict):
             continue
 
-        form = get_horse_form(horse)
-        form_digits = "".join(re.findall(r"[0-9Xx-]", form)) if form != "-" else "-"
+        form_digits, _form_surface_data = _last_six_form_and_surfaces(horse, selected_date)
         r = by_index.get(
             horse_index,
             {"rank": "-", "score": None, "label": "-", "components": {}},
@@ -4601,7 +4651,7 @@ else:
     df_grid["_last_prize"] = [x[10] for x in _last_meta]
 
     df_grid["_form_surfaces"] = [
-        _last_six_surface_data(horses[int(hidx)], selected_date)
+        _last_six_form_and_surfaces(horses[int(hidx)], selected_date)[1]
         if str(hidx).strip().lstrip("-").isdigit() and 0 <= int(hidx) < len(horses) and isinstance(horses[int(hidx)], dict) else ""
         for hidx in df["_horse_index"].tolist()
     ]
