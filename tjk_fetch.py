@@ -129,40 +129,23 @@ def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
     request_headers.setdefault("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7")
     if host in ("www.tjk.org", "tjk.org"):
         request_headers["Referer"] = "https://tjk.org"
-    # Çağrı noktasının içerik türü tercihini koru: HTML sayfaları text/html,
-    # JSON uç noktaları ise oturumun varsayılan Accept başlığıyla istenir.
-    request_headers.setdefault(
-        "Accept",
-        _HTTP_SESSION.headers.get("Accept", "application/json, text/javascript, */*; q=0.01")
+    # Çağrı noktalarından gelen eski HTML Accept başlıklarını da ortak
+    # oturumdaki kullanıcının belirttiği AJAX başlığıyla tutarlı hale getir.
+    request_headers["Accept"] = _HTTP_SESSION.headers.get(
+        "Accept", "application/json, text/javascript, */*; q=0.01"
     )
-    # TJK isteklerini seri ve kontrollü gönder. Önceki sürüm kilitliyordu ancak
-    # istekler arasında hiç aralık bırakmıyordu; yoğun analizde 429 nedeniyle
-    # bazı atların geçmişi boş kalabiliyordu.
-    max_429_retries = 3
-    for attempt in range(max_429_retries + 1):
-        with _HTTP_LOCK:
-            response = _HTTP_SESSION.get(url, timeout=timeout, headers=request_headers, **kwargs)
-            if response.status_code != 429:
-                break
-            retry_after = (response.headers.get("Retry-After") or "").strip()
-            wait_seconds = 5 * (2 ** attempt)
-            if retry_after:
-                try:
-                    wait_seconds = max(1.0, float(retry_after))
-                except ValueError:
-                    try:
-                        wait_dt = parsedate_to_datetime(retry_after)
-                        wait_seconds = max(1.0, (wait_dt - datetime.now(timezone.utc)).total_seconds())
-                    except Exception:
-                        pass
-            wait_seconds = min(wait_seconds, 25.0)
-            if attempt < max_429_retries:
-                _time.sleep(wait_seconds)
+    # requests.Session çerez havuzu ve bağlantı adaptörleri eşzamanlı
+    # kullanımlarda bazı TJK yanıtlarının/çerez güncellemelerinin karışmasına
+    # neden olabilir. Program, geçmiş ve galop aynı oturumu kullandığından
+    # gerçek GET işlemini de ortak kilitle seri hale getir. Bu bir bekleme
+    # süresi veya retry değildir; istekler sırayla, hemen gönderilir.
+    with _HTTP_LOCK:
+        response = _HTTP_SESSION.get(url, timeout=timeout, headers=request_headers, **kwargs)
     if response.status_code == 429:
         retry_after = response.headers.get("Retry-After", "")
         detail = f" TJK Retry-After: {retry_after}." if retry_after else ""
         preview = normalize_text(response.text[:180]) if response.text else ""
-        raise RuntimeError(f"TJK HTTP 429 döndürdü; {max_429_retries} tekrar denendi.{detail} {preview}")
+        raise RuntimeError(f"TJK HTTP 429 döndürdü; istek TJK sunucusunda reddedildi.{detail} {preview}")
     if response.status_code == 403:
         raise RuntimeError("TJK HTTP 403 döndürdü; erişim TJK sunucusunda reddedildi.")
     response.raise_for_status()
@@ -449,6 +432,12 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     h["no"] = _first_anycase(h, "NO", "S", "NUMARA", "NUMBER", "HORSE_NO", default="")
     h["age"] = _first_anycase(h, "YAS", "YAŞ", "AGE", default="")
     h["weight"] = _first_anycase(h, "KILO", "SIKLET", "SİKLET", "WEIGHT", default="")
+    h["extraWeight"] = _first_anycase(
+        h, "FAZLAKILO", "FAZLA_KILO", "FAZLA KG", "FAZLAKG",
+        "FAZLASIKLET", "FAZLA_SIKLET", "EXTRAWEIGHT", "EXTRA_WEIGHT",
+        "EXTRAKG", "EXTRA_KG", "ADDITIONALWEIGHT", "OVERWEIGHT",
+        "KILOFARKI", "KILO_FARKI", default=""
+    )
     h["jockey"] = _first_anycase(h, "JOKEYADI", "JOKEY", "JOKEY_ADI", "JOCKEY", default="")
     h["trainer"] = _first_anycase(h, "ANTRENORADI", "ANTRENOR", "ANT", "TRAINER", default="")
     h["owner"] = _first_anycase(h, "SAHIPADI", "SAHIP", "SAHİP", "OWNER", default="")
@@ -456,16 +445,11 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
 
     # TJK ekranında gösterilen SON 6 Y. alanı SON6Y'dir. SON6 bazı JSON
     # sürümlerinde işaretli/yardımcı bir değer içerdiğinden öncelik SON6Y'de.
-    # TJK ekranındaki "Son 6" sütununun kaynağı SON6Y'dir.
-    # FORM/FORMA başka amaçlı form alanı olabilir; SON6Y varsa mutlaka onu göster.
-    son6y_value = _first_anycase(
-        h, "SON6Y", "SON_ALTI_Y", "SONALTIY", "LAST6", "LASTSIX",
-        "SON6", "SON_ALTI", default=""
-    )
-    h["last6"] = _clean_form_value(son6y_value)
-    h["form"] = h["last6"]
+    form_value = _first_anycase(h, "SON6Y", "SON_ALTI_Y", "SONALTIY", "LAST6", "LASTSIX", "SON6", "SON_ALTI", default="")
+    h["last6"] = _clean_form_value(form_value)
+    h["form"] = _clean_form_value(_first_anycase(h, "FORMA", "FORM", default=h["last6"])) or h["last6"]
 
-    h["agf"] = _first_anycase(h, "AGF1", "AGF", default="")
+    h["agf"] = _first_anycase(h, "AGF", "AGFORANI", "AGF_ORANI", "AGFYUZDE", "AGF_YUZDE", "AGF1", default="")
     h["odds"] = _first_anycase(h, "GANYAN", "GNY", "ODDS", default="")
     h["st"] = _first_anycase(h, "START", "ST", "KULVAR", default="")
     h["kgs"] = _first_anycase(h, "KGS", default="")
@@ -660,8 +644,13 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     result["agf"] = (
-        result.get("agf")
-        or result.get("AGF")
+        result.get("AGF")
+        or result.get("agfOrani")
+        or result.get("agf_orani")
+        or result.get("agfYuzde")
+        or result.get("agf_yuzde")
+        or result.get("agf")
+        or result.get("AGF1")
         or ""
     )
 
@@ -685,12 +674,10 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
         or ""
     )
 
-    # SON6Y/last6 resmi SON 6 Y. alanıdır; genel FORM alanından önceliklidir.
     result["form"] = (
-        result.get("SON6Y")
-        or result.get("son6y")
+        result.get("form")
+        or result.get("Forma")
         or result.get("last6")
-        or result.get("Son 6 Y.")
         or ""
     )
 
@@ -702,8 +689,8 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
 
     # Form alanında SON6Y, SON6 yardımcı alanından önce gelir.
     normalized_form = _clean_form_value(
-        result.get("SON6Y") or result.get("son6y") or result.get("last6")
-        or result.get("Son 6 Y.") or result.get("SON6") or ""
+        result.get("form") or result.get("Forma") or result.get("SON6Y")
+        or result.get("son6y") or result.get("last6") or result.get("SON6") or ""
     )
     if normalized_form:
         result["form"] = normalized_form
@@ -1077,13 +1064,14 @@ def _merge_history(primary: List[Dict[str, Any]], fallback: List[Dict[str, Any]]
 
 
 class _TJKTableParser:
-    """TJK HTML tablolarını ve sayfalama bağlantılarını stdlib ile ayrıştırır."""
+    """TJK HTML tablosunu stdlib ile parse eder; BeautifulSoup gerektirmez."""
     def __init__(self):
+        from html.parser import HTMLParser
         self.rows = []
-        self.links = []
         self._row = None
         self._cell = None
-        self._anchor = None
+        self._buf = []
+        self._href = ""
 
     def feed(self, html_text: str):
         from html.parser import HTMLParser
@@ -1092,21 +1080,19 @@ class _TJKTableParser:
         class P(HTMLParser):
             def handle_starttag(self, tag, attrs):
                 tag = tag.lower()
-                attrs = {str(k).lower(): v for k, v in attrs}
                 if tag == "tr":
                     outer._row = []
                 elif tag in ("td", "th") and outer._row is not None:
                     outer._cell = {"text": [], "href": ""}
-                elif tag == "a":
-                    outer._anchor = {"href": attrs.get("href") or "", "text": []}
-                    if outer._cell is not None:
-                        outer._cell["href"] = attrs.get("href") or ""
+                    outer._buf = []
+                elif tag == "a" and outer._cell is not None:
+                    for k, v in attrs:
+                        if k.lower() == "href":
+                            outer._cell["href"] = v or ""
 
             def handle_data(self, data):
                 if outer._cell is not None:
                     outer._cell["text"].append(data)
-                if outer._anchor is not None:
-                    outer._anchor["text"].append(data)
 
             def handle_endtag(self, tag):
                 tag = tag.lower()
@@ -1118,65 +1104,61 @@ class _TJKTableParser:
                     if outer._row:
                         outer.rows.append(outer._row)
                     outer._row = None
-                elif tag == "a" and outer._anchor is not None:
-                    outer.links.append({
-                        "href": outer._anchor.get("href", ""),
-                        "text": " ".join("".join(outer._anchor.get("text", [])).split()),
-                    })
-                    outer._anchor = None
 
+        # HTMLParser.feed() None döndürür; gerçek satırlar self.rows içindedir.
+        # Eski kod feed() dönüşünü rows olarak aldığı için rows=None oluyor ve
+        # doğrudan TJK fallback'i hiç parse edilemiyordu.
         P(convert_charrefs=True).feed(html_text or "")
         return self.rows
 
 
 def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
-    """TJK AtKosuBilgileri geçmişini sayfaları takip ederek ortak şemaya çevirir."""
-    from urllib.parse import urlencode, urljoin, urlparse, parse_qs
+    """TJK AtKosuBilgileri sayfasını doğrudan okuyup ortak geçmiş şemasına çevirir.
 
+    TJK'nin gerçek AtKosuBilgileri tablosu 2026 sürümünde tipik olarak şu sıradadır:
+    Tarih, Şehir, Msf, Pist, S, Derece, Sıklet, Takı, Jokey, St, Gny,
+    Grup, K. No-K. Adı, Kcins, Ant., Sahip, HP, Ikramiye, S20.
+
+    Buradaki kritik nokta: ``S`` bitiriş sırasıdır, ``St`` ise start/kulvardır.
+    Eski parser bu iki alanı karıştırıyor ve 16 kolonluk eski şemaya zorladığı
+    için geçmiş verisini BİZİM SKOR'a kullanılabilir biçimde aktaramıyordu.
+    """
+    # TJK'nın herkese açık at geçmişi sayfası; VHS/X-Auth gerektirmez.
+    # Bu URL, kullanıcının paylaştığı TJK istatistik sayfasındaki
+    # "Hipodrom / Jokey / Pist / Mesafe" bağlantılarının kullandığı
+    # gerçek büyük-küçük harf ve parametre adlarıyla aynıdır.
+    # TJK sayfası QueryParameter_YIL=-1 ile tüm yılları döndürür.
+    from urllib.parse import urlencode
     query = urlencode({"QueryParameter_AtId": str(at_id), "QueryParameter_YIL": "-1"})
-    base_path = f"{TJK_BASE}/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri"
-    first_urls = [
-        f"{base_path}?1=1&{query}",
-        f"{base_path}?{query}",
+    urls = [
+        f"{TJK_BASE}/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri?{query}",
+        # Bazı eski TJK sayfaları 1=1 parametresini de kullanır.
+        f"{TJK_BASE}/TR/YarisSever/Query/ConnectedPage/AtKosuBilgileri?1=1&{query}",
     ]
+    last_error = None
 
-    def norm_header(value: Any) -> str:
-        value = _clean_value(value).lower()
-        value = (value.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
-                       .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
-        return re.sub(r"[^a-z0-9]+", "", value)
+    def norm_header(x: str) -> str:
+        x = _clean_value(x).lower()
+        x = (x.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
+               .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
+        x = re.sub(r"[^a-z0-9]+", "", x)
+        return x
 
     header_alias = {
         "tarih": "date", "sehir": "city", "msf": "distance", "mesafe": "distance",
-        "pist": "surface", "s": "place", "sira": "place", "derece": "time",
-        "siklet": "weight", "taki": "equipment", "jokey": "jockey", "st": "post",
-        "gny": "odds", "grup": "group", "knokadi": "raceName", "knokko": "raceName",
-        "kadi": "raceName", "kcins": "raceType", "ant": "trainer", "sahip": "owner",
-        "hp": "hp", "ikramiye": "prize", "s20": "l20",
+        "pist": "surface", "s": "place", "derece": "time", "siklet": "weight",
+        "taki": "equipment", "jokey": "jockey", "st": "post", "gny": "odds",
+        "grup": "group", "knokadi": "raceName", "knokko": "raceName",
+        "kadi": "raceName", "kcins": "raceType", "ant": "trainer",
+        "ant": "trainer", "sahip": "owner", "hp": "hp", "ikramiye": "prize",
+        "s20": "l20",
     }
-    fixed_21_columns = [
-        "date", "city", "distance", "surface", "place", "time", "weight",
-        "equipment", "jockey", "post", "odds", "group", "raceNo", "raceName",
-        "trainer", "owner", "hp", "prize", "l20", "video", "photo",
-    ]
-    date_pattern = re.compile(
-        r"(?:\b\d{1,2}[./-]\d{1,2}[./-]20\d{2}\b|\b20\d{2}-\d{1,2}-\d{1,2}\b)"
-    )
-    seen_urls = set()
-    pending = list(first_urls)
-    parsed_by_key = {}
-    reported_total = 0
-    pages_read = 0
-    last_error = None
 
-    while pending and pages_read < 25:
-        url = pending.pop(0)
-        if url in seen_urls:
-            continue
-        seen_urls.add(url)
+    for url in urls:
         try:
             response = _tjk_get(
-                url, timeout=timeout,
+                url,
+                timeout=timeout,
                 headers={
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -1191,136 +1173,90 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
                 last_error = RuntimeError(f"TJK HTTP {response.status_code}")
                 continue
 
-            html = response.text or ""
             parser = _TJKTableParser()
-            rows = parser.feed(html)
-            pages_read += 1
-
-            count_match = re.search(
-                r"Toplam\s+(\d+)\s+sonu[cç]tan\s+(\d+)\s+tanesi\s+g[oö]steriliyor",
-                html, re.IGNORECASE,
-            )
-            if count_match:
-                reported_total = max(reported_total, int(count_match.group(1)))
-
+            rows = parser.feed(response.text or "")
+            parsed: List[Dict[str, Any]] = []
             header_idx = None
             header_map: Dict[int, str] = {}
+
+            # Önce gerçek başlık satırını bul.
             for ri, cells in enumerate(rows):
-                headers = [norm_header(c[0]) for c in cells]
-                if "tarih" in headers and ("derece" in headers or "pist" in headers) and ("ikramiye" in headers or "hp" in headers):
+                texts = [_clean_value(c[0]) for c in cells]
+                norms = [norm_header(x) for x in texts]
+                if "tarih" in norms and ("derece" in norms or "pist" in norms) and ("ikramiye" in norms or "hp" in norms):
                     header_idx = ri
-                    header_map = {i: header_alias[h] for i, h in enumerate(headers) if h in header_alias}
+                    for ci, h in enumerate(norms):
+                        if h in header_alias:
+                            header_map[ci] = header_alias[h]
                     break
 
             for ri, cells in enumerate(rows):
                 if header_idx is not None and ri <= header_idx:
                     continue
-                values = [_clean_value(c[0]) for c in cells]
-                if len(values) < 8 or not date_pattern.search(str(values[0] if values else "")):
+                texts = [_clean_value(c[0]) for c in cells]
+                if len(texts) < 8:
+                    continue
+                first = str(texts[0] if texts else "")
+                if not re.search(r"\d{1,2}[./]\d{1,2}[./]20\d{2}", first):
                     continue
 
                 row: Dict[str, Any] = {}
-                # 21 hücreli TJK gövde yapısında K.No ve K.Adı ayrı hücrelerdir.
-                # Daha kısa/uzun varyantlarda başlık eşlemesini kullan; 19 hücreyi
-                # yanlışlıkla 21 hücrelik düzene zorlayıp sütunları kaydırma.
-                if len(values) >= 21:
-                    row = {key: values[i] for i, key in enumerate(fixed_21_columns) if i < len(values)}
+                # TJK'nın gerçek tbody satırında K. No ve K. Adı iki ayrı
+                # hücredir; thead başlığı ise bunları tek başlıkta birleştirir.
+                # Bu nedenle 19+ hücreli satırlarda başlık indekslerini değil,
+                # TJK'nın gözlenen 21 hücrelik satır sırasını kullan.
+                if len(texts) >= 19:
+                    cols = [
+                        "date", "city", "distance", "surface", "place", "time", "weight",
+                        "equipment", "jockey", "post", "odds", "group", "raceNo", "raceName",
+                        "trainer", "owner", "hp", "prize", "l20", "video", "photo",
+                    ]
+                    row = {cols[i]: texts[i] for i in range(min(len(cols), len(texts)))}
                 elif header_map:
-                    row = {key: values[i] for i, key in header_map.items() if i < len(values)}
-                else:
-                    # Başlık satırı yoksa yalnızca açıkça tanınan tarihli satırı
-                    # temel kolon sırasıyla al; bilinmeyen alanları uydurma.
-                    fallback_cols = fixed_21_columns[:len(values)]
-                    row = {key: values[i] for i, key in enumerate(fallback_cols)}
+                    for ci, key in header_map.items():
+                        if ci < len(texts):
+                            row[key] = texts[ci]
 
-                normalized = _normalize_history_row(row)
-                if normalized and normalized.get("date"):
-                    # Aynı koşunun farklı sayfalarda tekrar edilmesini engelle.
-                    dedupe_key = (
-                        str(normalized.get("date", "")),
-                        str(normalized.get("city", "")),
-                        str(normalized.get("distance", "")),
-                        str(normalized.get("surface", "")),
-                        str(normalized.get("raceName", "")),
-                        str(normalized.get("place", "")),
-                    )
-                    parsed_by_key[dedupe_key] = normalized
+                nr = _normalize_history_row(row)
+                if nr and nr.get("date"):
+                    parsed.append(nr)
 
-            # TJK sayfalama linklerini yalnızca aynı geçmiş sayfası ve aynı AtId
-            # için takip et; at/jokey bağlantılarına gitme.
-            for link in parser.links:
-                href = str(link.get("href") or "").strip()
-                label = str(link.get("text") or "").strip().lower()
-                if not href or href.startswith(("javascript:", "#", "mailto:")):
-                    continue
-                absolute = urljoin(url, href)
-                parts = urlparse(absolute)
-                current = urlparse(base_path)
-                if parts.netloc and parts.netloc.lower() not in urlparse(TJK_BASE).netloc.lower():
-                    continue
-                if "AtKosuBilgileri".lower() not in parts.path.lower():
-                    continue
-                params = parse_qs(parts.query)
-                page_like = (
-                    label.isdigit()
-                    or any(word in label for word in ("sonraki", "next", "ileri", "»", ">"))
-                    or any(k.lower() in {"page", "sayfa", "p", "start", "offset", "pageindex"} for k in params)
+            if parsed:
+                # TJK sayfası sonuç sayısını HTML içinde ayrıca bildiriyor.
+                # Bu sayı ayrıştırılan satırdan fazlaysa eksik geçmişi tam veri
+                # gibi döndürme; analiz motoru eksik veriyle çalışmasın.
+                count_match = re.search(
+                    r"Toplam\s+(\d+)\s+sonu[cç]tan\s+(\d+)\s+tanesi\s+g[oö]steriliyor",
+                    response.text or "", re.IGNORECASE,
                 )
-                if not page_like:
-                    continue
-                link_at_id = next((v for k, vals in params.items() if k.lower() in {"queryparameter_atid", "atid"} for v in vals), "")
-                if link_at_id and str(link_at_id) != str(at_id):
-                    continue
-                if absolute not in seen_urls and absolute not in pending:
-                    pending.append(absolute)
-
+                if count_match:
+                    total_count = int(count_match.group(1))
+                    shown_count = int(count_match.group(2))
+                    # TJK bazı atlarda ilk sayfayı gösterip kalan kayıtları
+                    # sayfalama/AJAX ile yükler. Önceki kod toplam > gösterilen
+                    # olduğunda ayrıştırılmış satırların tamamını çöpe atıyordu;
+                    # bu yüzden bu atların geçmişi sıfır görünüyordu. Mevcut
+                    # gerçek satırları koru ve eksik olma durumunu metadata ile
+                    # bildir. Böylece veri kaybolmaz ve eksiklik gizlenmez.
+                    parsed_count = len(parsed)
+                    for item in parsed:
+                        item["_pageShownCount"] = shown_count
+                        item["_totalHistoryCount"] = total_count
+                        item["_historyPartial"] = bool(
+                            shown_count < total_count or parsed_count < shown_count
+                        )
+                    if parsed_count < shown_count:
+                        last_error = RuntimeError(
+                            f"TJK {shown_count} kayıt gösterdi; {parsed_count} satır ayrıştırıldı."
+                        )
+                return parsed
+            last_error = RuntimeError("TJK geçmiş tablosu bulundu ancak yarış satırı ayrıştırılamadı")
         except Exception as exc:
             last_error = exc
 
-    parsed = list(parsed_by_key.values())
-    if parsed:
-        def _history_sort_date(item: Dict[str, Any]) -> date:
-            raw_date = str(item.get("date") or "").strip()
-            if not raw_date:
-                return date.min
-            # Tarihleri string olarak sıralamak dd.mm.yyyy biçiminde hatalıdır.
-            # Önce ISO, ardından TJK'nın gün.ay.yıl biçimlerini gerçek tarihe çevir.
-            try:
-                return datetime.fromisoformat(raw_date.replace("Z", "+00:00")).date()
-            except Exception:
-                pass
-            for fmt in ("%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y",
-                        "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
-                try:
-                    return datetime.strptime(raw_date[:10], fmt).date()
-                except Exception:
-                    continue
-            match = re.search(
-                r"(\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})",
-                raw_date,
-            )
-            if match:
-                token = match.group(1)
-                for fmt in ("%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y",
-                            "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
-                    try:
-                        return datetime.strptime(token, fmt).date()
-                    except Exception:
-                        continue
-            return date.min
-
-        parsed.sort(key=_history_sort_date, reverse=True)
-        if reported_total:
-            partial = len(parsed) < reported_total
-            for item in parsed:
-                item["_pageShownCount"] = len(parsed)
-                item["_totalHistoryCount"] = reported_total
-                item["_historyPartial"] = partial
-        return parsed
-
     if last_error:
         raise last_error
-    raise RuntimeError("TJK AtKosuBilgileri sayfasında tarihli geçmiş koşu kaydı bulunamadı.")
+    return []
 
 
 def get_horse_history(at_id: Any, timeout: int = 45, force_refresh: bool = False) -> Dict[str, Any]:
@@ -1351,10 +1287,7 @@ def get_horse_history(at_id: Any, timeout: int = 45, force_refresh: bool = False
             "historySource": "TJK AtKosuBilgileri (açık sayfa)",
             "atId": str(at_id),
         }
-        # Eksik geçmişi 180 dakika cache'lemek aynı eksikliği sabitler.
-        # Yalnızca tamamlanmış geçmişi cache'e yaz.
-        if result["historyComplete"]:
-            _save_at_data_cache("history", at_id, result)
+        _save_at_data_cache("history", at_id, result)
         return result
     except Exception as exc:
         return {
@@ -1514,8 +1447,6 @@ def get_horse_enrichment(
     result = {
         "ok": bool(history or workouts), "history": history, "workouts": workouts,
         "historyCount": len(history), "workoutCount": len(workouts),
-        "historyComplete": bool(history_data.get("historyComplete", True)),
-        "historyReportedTotal": int(history_data.get("historyReportedTotal", len(history)) or len(history)),
         "earnings": history_data.get("earnings") or _earnings_from_history(history),
         "historySource": history_data.get("historySource", "TJK doğrudan"),
         "workoutSource": workout_data.get("workoutSource", ""),
