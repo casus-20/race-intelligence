@@ -1279,7 +1279,37 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
 
     parsed = list(parsed_by_key.values())
     if parsed:
-        parsed.sort(key=lambda item: str(item.get("date", "")), reverse=True)
+        def _history_sort_date(item: Dict[str, Any]) -> date:
+            raw_date = str(item.get("date") or "").strip()
+            if not raw_date:
+                return date.min
+            # Tarihleri string olarak sıralamak dd.mm.yyyy biçiminde hatalıdır.
+            # Önce ISO, ardından TJK'nın gün.ay.yıl biçimlerini gerçek tarihe çevir.
+            try:
+                return datetime.fromisoformat(raw_date.replace("Z", "+00:00")).date()
+            except Exception:
+                pass
+            for fmt in ("%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y",
+                        "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+                try:
+                    return datetime.strptime(raw_date[:10], fmt).date()
+                except Exception:
+                    continue
+            match = re.search(
+                r"(\\d{1,2}[./-]\\d{1,2}[./-]\\d{4}|\\d{4}[./-]\\d{1,2}[./-]\\d{1,2})",
+                raw_date,
+            )
+            if match:
+                token = match.group(1)
+                for fmt in ("%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y",
+                            "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+                    try:
+                        return datetime.strptime(token, fmt).date()
+                    except Exception:
+                        continue
+            return date.min
+
+        parsed.sort(key=_history_sort_date, reverse=True)
         if reported_total:
             partial = len(parsed) < reported_total
             for item in parsed:
