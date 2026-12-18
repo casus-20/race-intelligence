@@ -1299,6 +1299,8 @@ def enrich_race_horses(
         item["_at_id"] = str(at_id or "")
         item["_history"] = history
         item["_workouts"] = workouts
+        item["_history_complete"] = bool(data.get("historyComplete", True)) if isinstance(data, dict) else False
+        item["_history_reported_total"] = int(data.get("historyReportedTotal", len(history)) or len(history)) if isinstance(data, dict) else len(history)
         item["_history_retry_checked"] = True
         item["_history_retry_note"] = retry_note
         item["_enrichment_error"] = str(data.get("error") or retry_note or "-") if isinstance(data, dict) else (retry_note or "-")
@@ -4302,11 +4304,12 @@ else:
                     continue
                 _hc = len(_h.get("_history", []) or [])
                 _wc = len(_h.get("_workouts", []) or [])
-                if _hc == 0 or _wc == 0:
+                _partial_history = not bool(_h.get("_history_complete", True))
+                if _hc == 0 or _wc == 0 or _partial_history:
                     debug_rows.append({
                         "At": get_horse_name(_h),
                         "AtId": _h.get("_at_id") or _h.get("atId") or "-",
-                        "Geçmiş": _hc,
+                        "Geçmiş": f"{_hc}/{_h.get('_history_reported_total', _hc)}" if _partial_history else _hc,
                         "Galop": _wc,
                         "Geçmiş kaynağı": str(_h.get("_history_source") or "-"),
                         "Galop kaynağı": str(_h.get("_workout_source") or "-"),
@@ -4315,7 +4318,7 @@ else:
             if debug_rows:
                 with st.expander(f"🔧 EKSİK GERÇEK TJK VERİLERİ — {len(debug_rows)} at", expanded=True):
                     st.dataframe(debug_rows, use_container_width=True, hide_index=True)
-                    st.caption("Geçmiş ve galop ayrı kaynaklardan alınır. AtId bulunmayan atlarda geçmiş sorgulanamaz; at adına göre galop yine denenir. TJK 429 verirse cooldown bittikten sonra MANUEL YENİDEN ANALİZ düğmesine basın.")
+                    st.caption("TJK HTML istekleri doğru içerik türüyle gönderilir; HTTP 429 durumunda kontrollü tekrar denenir. Eksik geçmişler 180 dakika cache'lenmez ve sonraki analizde yeniden sorgulanır.")
         except Exception as exc:
             real_status.update(
                 label="❌ Gerçek TJK veri analizi başarısız",
