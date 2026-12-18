@@ -129,23 +129,40 @@ def _tjk_get(url: str, *, timeout=30, headers=None, **kwargs):
     request_headers.setdefault("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7")
     if host in ("www.tjk.org", "tjk.org"):
         request_headers["Referer"] = "https://tjk.org"
-    # Çağrı noktalarından gelen eski HTML Accept başlıklarını da ortak
-    # oturumdaki kullanıcının belirttiği AJAX başlığıyla tutarlı hale getir.
-    request_headers["Accept"] = _HTTP_SESSION.headers.get(
-        "Accept", "application/json, text/javascript, */*; q=0.01"
+    # Çağrı noktasının içerik türü tercihini koru: HTML sayfaları text/html,
+    # JSON uç noktaları ise oturumun varsayılan Accept başlığıyla istenir.
+    request_headers.setdefault(
+        "Accept",
+        _HTTP_SESSION.headers.get("Accept", "application/json, text/javascript, */*; q=0.01")
     )
-    # requests.Session çerez havuzu ve bağlantı adaptörleri eşzamanlı
-    # kullanımlarda bazı TJK yanıtlarının/çerez güncellemelerinin karışmasına
-    # neden olabilir. Program, geçmiş ve galop aynı oturumu kullandığından
-    # gerçek GET işlemini de ortak kilitle seri hale getir. Bu bir bekleme
-    # süresi veya retry değildir; istekler sırayla, hemen gönderilir.
-    with _HTTP_LOCK:
-        response = _HTTP_SESSION.get(url, timeout=timeout, headers=request_headers, **kwargs)
+    # TJK isteklerini seri ve kontrollü gönder. Önceki sürüm kilitliyordu ancak
+    # istekler arasında hiç aralık bırakmıyordu; yoğun analizde 429 nedeniyle
+    # bazı atların geçmişi boş kalabiliyordu.
+    max_429_retries = 3
+    for attempt in range(max_429_retries + 1):
+        with _HTTP_LOCK:
+            response = _HTTP_SESSION.get(url, timeout=timeout, headers=request_headers, **kwargs)
+            if response.status_code != 429:
+                break
+            retry_after = (response.headers.get("Retry-After") or "").strip()
+            wait_seconds = 5 * (2 ** attempt)
+            if retry_after:
+                try:
+                    wait_seconds = max(1.0, float(retry_after))
+                except ValueError:
+                    try:
+                        wait_dt = parsedate_to_datetime(retry_after)
+                        wait_seconds = max(1.0, (wait_dt - datetime.now(timezone.utc)).total_seconds())
+                    except Exception:
+                        pass
+            wait_seconds = min(wait_seconds, 25.0)
+            if attempt < max_429_retries:
+                _time.sleep(wait_seconds)
     if response.status_code == 429:
         retry_after = response.headers.get("Retry-After", "")
         detail = f" TJK Retry-After: {retry_after}." if retry_after else ""
         preview = normalize_text(response.text[:180]) if response.text else ""
-        raise RuntimeError(f"TJK HTTP 429 döndürdü; istek TJK sunucusunda reddedildi.{detail} {preview}")
+        raise RuntimeError(f"TJK HTTP 429 döndürdü; {max_429_retries} tekrar denendi.{detail} {preview}")
     if response.status_code == 403:
         raise RuntimeError("TJK HTTP 403 döndürdü; erişim TJK sunucusunda reddedildi.")
     response.raise_for_status()
@@ -1185,8 +1202,14 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
                 texts = [_clean_value(c[0]) for c in cells]
                 if len(texts) < 8:
                     continue
-                first = str(texts[0] if texts else "")
-                if not re.search(r"\d{1,2}[./]\d{1,2}[./]20\d{2}", first):
+                first = str(texts[0] if texts else "").strip()
+                # TJK farklı sayfa sürümlerinde tarihi dd.mm.yyyy, dd/mm/yyyy,
+                # dd-mm-yyyy veya ISO yyyy-mm-dd biçiminde döndürebiliyor.
+                date_pattern = (
+                    r"(?:\b\d{1,2}[./-]\d{1,2}[./-]20\d{2}\b|"
+                    r"\b20\d{2}-\d{1,2}-\d{1,2}\b)"
+                )
+                if not re.search(date_pattern, first):
                     continue
 
                 row: Dict[str, Any] = {}
@@ -1276,7 +1299,10 @@ def get_horse_history(at_id: Any, timeout: int = 45, force_refresh: bool = False
             "historySource": "TJK AtKosuBilgileri (açık sayfa)",
             "atId": str(at_id),
         }
-        _save_at_data_cache("history", at_id, result)
+        # Eksik geçmişi 180 dakika cache'lemek aynı eksikliği sabitler.
+        # Yalnızca tamamlanmış geçmişi cache'e yaz.
+        if result["historyComplete"]:
+            _save_at_data_cache("history", at_id, result)
         return result
     except Exception as exc:
         return {
