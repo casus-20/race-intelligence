@@ -1672,7 +1672,7 @@ def _last_six_form_and_surfaces(horse: Dict[str, Any], target_date: Any = None) 
 
         # TJK sonuç hücresinde derece sayısal değilse (örn. derecesiz/çekildi)
         # X göster; 0 gibi gerçek sayısal sonuçları aynen koru.
-        match = re.search(r"\\d+", result_text)
+        match = re.search(r"\d+", result_text)
         digit = match.group(0) if match else "X"
         digits.append(digit)
 
