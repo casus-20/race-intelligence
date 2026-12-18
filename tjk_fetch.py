@@ -412,7 +412,21 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     h = dict(horse)
     # TJK günlük JSON alanları farklı sürümlerde farklı büyük/küçük harfle gelebilir.
     # At kimliği için program numarası kesinlikle kullanılmaz.
-    at_id = _first_anycase(h, "ATID", "AT_ID", "ATKOD", "HORSEID", "HORSE_ID", "KOD", "ID", default="")
+    at_id = _first_anycase(
+        h, "ATID", "AT_ID", "TJKATID", "TJK_AT_ID", "ATKOD", "ATKODU", "AT_KODU",
+        "HORSEID", "HORSE_ID", "HORSEKEY", "HORSE_KEY", "KOD", "ID", default=""
+    )
+    if not at_id:
+        # Bazı TJK cevaplarında kimlik at/horse/data alt nesnesinde bulunabiliyor.
+        for nested_key in ("AT", "at", "HORSE", "horse", "DATA", "data"):
+            nested = h.get(nested_key)
+            if isinstance(nested, dict):
+                at_id = _first_anycase(
+                    nested, "ATID", "AT_ID", "TJKATID", "ATKOD", "ATKODU",
+                    "HORSEID", "HORSE_ID", "ID", default=""
+                )
+                if at_id:
+                    break
     h["atId"] = str(at_id) if at_id not in (None, "") else ""
     h["name"] = _first_anycase(h, "AD", "ATADI", "AT_ADI", "AtAdi", "NAME", "HORSE", "HORSE_NAME", default="")
     h["no"] = _first_anycase(h, "NO", "S", "NUMARA", "NUMBER", "HORSE_NO", default="")
@@ -1234,13 +1248,14 @@ def _direct_tjk_history(at_id: str, timeout: int = 25) -> List[Dict[str, Any]]:
     return []
 
 
-def get_horse_history(at_id: Any, timeout: int = 45) -> Dict[str, Any]:
-    """Atın tüm geçmiş koşularını TJK'nın açık AtKosuBilgileri sayfasından alır."""
+def get_horse_history(at_id: Any, timeout: int = 45, force_refresh: bool = False) -> Dict[str, Any]:
+    """At geçmişini TJK'dan alır; force_refresh cache'i atlayarak kaynağa gider."""
     if at_id in (None, ""):
         return {"ok": False, "history": [], "historyCount": 0, "error": "atId yok"}
-    cached = _load_at_data_cache("history", at_id)
-    if isinstance(cached, dict) and cached.get("ok") and isinstance(cached.get("history"), list):
-        return cached
+    if not force_refresh:
+        cached = _load_at_data_cache("history", at_id)
+        if isinstance(cached, dict) and cached.get("ok") and isinstance(cached.get("history"), list):
+            return cached
     try:
         history = _direct_tjk_history(str(at_id), timeout=min(timeout, 35))
         if not history:
@@ -1271,7 +1286,7 @@ def get_horse_history(at_id: Any, timeout: int = 45) -> Dict[str, Any]:
         }
 
 
-def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict[str, Any]:
+def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45, force_refresh: bool = False) -> Dict[str, Any]:
     """TJK İdman İstatistikleri tablosunu gerçek kolon adlarıyla çözümler.
 
     Önce TJK at kimliğiyle sorgular (QueryParameter_AtId); kimlik yoksa
@@ -1281,7 +1296,7 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
     horse_name = normalize_text(horse)
     if not horse_name and at_id in (None, ""):
         return {"ok": False, "workouts": [], "error": "At adı/AtId yok"}
-    if at_id not in (None, ""):
+    if at_id not in (None, "") and not force_refresh:
         cached = _load_at_data_cache("workouts", at_id)
         if isinstance(cached, dict) and cached.get("ok") and isinstance(cached.get("workouts"), list):
             return cached
@@ -1289,13 +1304,14 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
     from urllib.parse import quote
     urls = []
     if at_id not in (None, ""):
-        # Atın kendi sayfasındaki "İdman İstatistikleri" bağlantısının
-        # kullandığı birebir açık URL biçimi.
+        # Önce gerçek TJK AtId ile sorgula.
         urls.extend([
             f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_AtId={quote(str(at_id))}",
             f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?1=1&QueryParameter_AtId={quote(str(at_id))}",
         ])
-    elif horse_name:
+    # AtId yanlış/eskimiş veya TJK sayfasında sonuçsuzsa at adıyla da dene.
+    # Bu yedek sorgu yalnızca AtId sorguları sonuç üretmediğinde çalışır.
+    if horse_name:
         urls.extend([
             f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_ATADI={quote(horse_name)}",
             f"{TJK_BASE}/TR/YarisSever/Query/Page/IdmanIstatistikleri?QueryParameter_AtAdi={quote(horse_name)}",
@@ -1401,13 +1417,13 @@ def get_horse_workouts(horse: str, at_id: Any = None, timeout: int = 45) -> Dict
 def get_horse_enrichment(
     at_id: Any, horse: str, timeout: int = 30, target_date: Any = None,
     target_city: str = "", target_distance: Any = None, target_surface: str = "",
-    target_class: str = "",
+    target_class: str = "", force_refresh: bool = False,
 ) -> Dict[str, Any]:
     """At geçmişi ve galoplarını doğrudan TJK'dan, seri ve ortak limit kontrolüyle alır."""
     # Aynı at için iki eşzamanlı TJK isteği üretme; 429 riskini azalt.
-    history_data = get_horse_history(at_id, timeout=timeout)
+    history_data = get_horse_history(at_id, timeout=timeout, force_refresh=force_refresh)
     # Geçmiş ve galop kaynakları birbirinden bağımsız olarak doğrudan sorgulanır.
-    workout_data = get_horse_workouts(horse, at_id=at_id, timeout=timeout)
+    workout_data = get_horse_workouts(horse, at_id=at_id, timeout=timeout, force_refresh=force_refresh)
     history = history_data.get("history", []) if isinstance(history_data, dict) else []
     workouts = workout_data.get("workouts", []) if isinstance(workout_data, dict) else []
     history = history if isinstance(history, list) else []
