@@ -1209,7 +1209,12 @@ def load_horse_enrichment(
         # Hata veya boş geçmiş döndüyse sonraki rerun'da yeniden TJK'ya sor.
         # Başarılı yanıtlar Streamlit session_state içinde tutulur; başka koşuya
         # ait bağlamın yanlışlıkla kullanılmasını engellemek için bağlam anahtarlı.
-        if isinstance(data, dict) and data.get("history") and data.get("workouts"):
+        if (
+            isinstance(data, dict)
+            and data.get("history")
+            and data.get("workouts")
+            and data.get("historyComplete", True)
+        ):
             cache[cache_key] = {**data, "_cached_at": datetime.now().timestamp()}
         return data if isinstance(data, dict) else {"ok": False, "history": [], "workouts": [], "error": "TJK yanıt biçimi geçersiz."}
     except Exception as exc:
@@ -6081,76 +6086,6 @@ else:
             )
             st.caption("Bu tablo yalnızca BİZİM SKOR motoruna aittir; REYTİNG puanlarını açıklamaz.")
 
-        with st.expander("🎯 REYTİNG — aktif bileşen puanları", expanded=True):
-            rating_breakdown_rows = []
-            # Bu tabloda yalnızca motorda gerçekten kullanılan beş bileşen gösterilir.
-            component_names = [
-                "Ortak Rakip + Kilo", "Kilo Uyumu", "Güncel Form",
-                "Pist / Mesafe", "Sınıf Uyumu",
-            ]
-            for rating_item in rating_results:
-                hi = rating_item["horse_index"]
-                horse = _ranking_input[hi] if hi < len(_ranking_input) else {}
-                comps = rating_item.get("components", {})
-                row = {
-                    "REYTİNG Sıra": rating_item.get("rank"),
-                    "No": get_horse_number(horse, hi + 1),
-                    "At": get_horse_name(horse),
-                    "REYTİNG": rating_item.get("score"),
-                }
-                for name in component_names:
-                    row[name] = comps.get(name)
-                row["Kullanılan bileşen"] = rating_item.get("available_components", 0)
-                row["Kullanılan ağırlık %"] = rating_item.get("available_weight_pct", 0)
-                _history = _rating_history_before_target(horse, selected_date) if isinstance(horse, dict) else []
-                _class_aliases = [
-                    "className", "class_name", "class", "classType", "class_type",
-                    "raceClass", "race_class", "raceClassName", "race_class_name",
-                    "raceType", "race_type", "raceTypeName", "race_type_name",
-                    "raceCondition", "race_condition", "condition", "conditionName",
-                    "condition_name", "kosuSinifi", "kosu_sinifi", "sinif", "Sınıf",
-                    "raceTitle", "race_title", "eventName", "event_name",
-                    "raceGroup", "race_group", "groupName", "group_name",
-                    "yarisTuru", "yaris_turu", "kosuTuru", "kosu_turu",
-                    "kosuAdi", "kosu_adi", "kosuSartiAdi", "kosu_sarti_adi",
-                    "raceName", "race_name", "kosu", "Koşu"
-                ]
-                _raw_classes = []
-                for _hr in _history:
-                    _cv = _rating_row_value(_hr, _class_aliases)
-                    if _cv not in (None, ""):
-                        _raw_classes.append(str(_cv))
-                row["Örnek geçmiş sınıf verisi"] = " | ".join(_raw_classes[:3]) if _raw_classes else "Bulunamadı"
-                # Gerçek TJK şemasını görmek için en yakın geçmiş kaydın alan adlarını ve değerlerini göster.
-                # Bu, yanlışlıkla sahip/antrenör adını sınıf olarak yorumlamayı engelleyen teşhis bilgisidir.
-                _first_history = _history[0] if _history and isinstance(_history[0], dict) else {}
-                _key_values = []
-                for _k, _v in _first_history.items():
-                    if isinstance(_v, (str, int, float, bool)) or _v is None:
-                        _key_values.append(f"{_k}={_v}")
-                    elif isinstance(_v, dict):
-                        _key_values.append(f"{_k}=<dict:{','.join(str(x) for x in list(_v.keys())[:12])}>")
-                    elif isinstance(_v, list):
-                        _key_values.append(f"{_k}=<list:{len(_v)}>")
-                row["İlk geçmiş kaydın alanları"] = " | ".join(_key_values[:70]) if _key_values else "Geçmiş kayıt yok"
-                row["Geçmiş kaynağı"] = horse.get("_history_source", "-") if isinstance(horse, dict) else "-"
-                row["Veri hatası"] = horse.get("_enrichment_error", "-") if isinstance(horse, dict) else "-"
-                row["Eksik bileşenler"] = ", ".join(name for name in component_names if comps.get(name) is None) or "Yok"
-                rating_breakdown_rows.append(row)
-            if rating_breakdown_rows:
-                st.dataframe(
-                    pd.DataFrame(rating_breakdown_rows),
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={"REYTİNG": st.column_config.NumberColumn("REYTİNG", format="%.2f")},
-                )
-            else:
-                st.warning("REYTİNG sonucu oluşmadı; hedef tarihten önceki geçmiş yarış verisi kontrol edilmeli.")
-            st.caption(
-                "REYTİNG yalnızca tanımlı beş bileşeni kullanır. Bu tablo motorun kalan bileşenlerini gösterir. "
-                "Boş bileşenler puana katılmaz; kalan ağırlıklar yeniden dağıtılır. "
-                "Hedef koşu gününün sonucu hesaba katılmaz."
-            )
 
     agf_values = [get_horse_agf(h) for h in horses if isinstance(h, dict)]
     if agf_values and all(v == "-" for v in agf_values):
