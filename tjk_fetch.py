@@ -456,9 +456,14 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
 
     # TJK ekranında gösterilen SON 6 Y. alanı SON6Y'dir. SON6 bazı JSON
     # sürümlerinde işaretli/yardımcı bir değer içerdiğinden öncelik SON6Y'de.
-    form_value = _first_anycase(h, "SON6Y", "SON_ALTI_Y", "SONALTIY", "LAST6", "LASTSIX", "SON6", "SON_ALTI", default="")
-    h["last6"] = _clean_form_value(form_value)
-    h["form"] = _clean_form_value(_first_anycase(h, "FORMA", "FORM", default=h["last6"])) or h["last6"]
+    # TJK ekranındaki "Son 6" sütununun kaynağı SON6Y'dir.
+    # FORM/FORMA başka amaçlı form alanı olabilir; SON6Y varsa mutlaka onu göster.
+    son6y_value = _first_anycase(
+        h, "SON6Y", "SON_ALTI_Y", "SONALTIY", "LAST6", "LASTSIX",
+        "SON6", "SON_ALTI", default=""
+    )
+    h["last6"] = _clean_form_value(son6y_value)
+    h["form"] = h["last6"]
 
     h["agf"] = _first_anycase(h, "AGF1", "AGF", default="")
     h["odds"] = _first_anycase(h, "GANYAN", "GNY", "ODDS", default="")
@@ -680,10 +685,12 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
         or ""
     )
 
+    # SON6Y/last6 resmi SON 6 Y. alanıdır; genel FORM alanından önceliklidir.
     result["form"] = (
-        result.get("form")
-        or result.get("Forma")
+        result.get("SON6Y")
+        or result.get("son6y")
         or result.get("last6")
+        or result.get("Son 6 Y.")
         or ""
     )
 
@@ -695,8 +702,8 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
 
     # Form alanında SON6Y, SON6 yardımcı alanından önce gelir.
     normalized_form = _clean_form_value(
-        result.get("form") or result.get("Forma") or result.get("SON6Y")
-        or result.get("son6y") or result.get("last6") or result.get("SON6") or ""
+        result.get("SON6Y") or result.get("son6y") or result.get("last6")
+        or result.get("Son 6 Y.") or result.get("SON6") or ""
     )
     if normalized_form:
         result["form"] = normalized_form
