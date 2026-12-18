@@ -1083,11 +1083,33 @@ def _weight_parts(value: Any) -> tuple[str, str]:
 def get_horse_weight(
     horse: Dict[str, Any],
 ) -> str:
-    base, extra = _weight_parts(
+    raw_weight = (
         horse.get("siklet")
         or horse.get("Sıklet")
         or horse.get("weight")
+        or horse.get("carriedWeight")
+        or horse.get("carried_weight")
     )
+    base, extra = _weight_parts(raw_weight)
+
+    # Bazı TJK yanıtlarında fazla kilo, ana kilo metninden ayrı alanlarda gelir.
+    # Ana alanda zaten + değer varsa ikinci kez ekleme.
+    if not extra:
+        for key in (
+            "fazlaKilo", "fazla_kilo", "fazla kilo", "extraWeight",
+            "extra_weight", "additionalWeight", "additional_weight",
+            "overWeight", "over_weight", "overweight",
+        ):
+            candidate = horse.get(key)
+            if candidate in (None, "", "-", 0, 0.0, "0", "0.0"):
+                continue
+            candidate_text = display_value(candidate, "").strip()
+            match = re.search(r"[+]?\s*(\d+(?:[.,]\d+)?)", candidate_text)
+            if match:
+                number = match.group(1).replace(",", ".")
+                extra = "+" + number
+                break
+
     return f"{base}\n{extra}" if extra else base
 
 
@@ -1102,13 +1124,15 @@ def get_horse_jockey(
     if not text:
         return "-"
 
-    # TJK'da AP bazı sayfalarda yalnız "AP", bazılarında "AP Apranti"
-    # olarak gelir. İkisini de görselde ikinci satıra taşırız.
-    m = re.match(r"^(.*?)(?:\s+)(AP(?:\s+Apranti)?|Apranti)$", text, flags=re.I)
-    if m:
-        label = "Ap"
-        return f"{m.group(1).strip()}\n{label}"
-    return text
+    # Jokey adını ve soyadını aynı hücrede iki satıra ayır.
+    # Apranti/AP bilgisi varsa soyad satırında korunur.
+    is_ap = bool(re.search(r"\s+(?:AP(?:\s+Apranti)?|Apranti)$", text, flags=re.I))
+    name = re.sub(r"\s+(?:AP(?:\s+Apranti)?|Apranti)$", "", text, flags=re.I).strip() if is_ap else text
+    parts = name.rsplit(None, 1)
+    if len(parts) == 2:
+        surname_line = parts[1] + (" (Ap)" if is_ap else "")
+        return f"{parts[0]}\n{surname_line}"
+    return name + (" (Ap)" if is_ap else "")
 
 
 def get_horse_hp(
@@ -1124,19 +1148,35 @@ def get_horse_hp(
 def get_horse_agf(
     horse: Dict[str, Any],
 ) -> str:
-    """AGF değerini tabloda yüzde işaretiyle göster; ham oranı değiştirme."""
-    raw_value = horse.get("agf")
-    if raw_value in (None, ""):
-        raw_value = horse.get("AGF")
+    """TJK at kaydındaki AGF alanını yüzde biçiminde gösterir."""
+    raw_value = None
+    for key in ("agf", "AGF", "agfOrani", "agf_orani", "agfRate", "agf_rate", "agfYuzde", "agf_yuzde"):
+        candidate = horse.get(key)
+        if candidate not in (None, "", "-", "—") and not isinstance(candidate, (dict, list, tuple)):
+            raw_value = candidate
+            break
+
+    # Servis alan adını farklı harf büyüklüğüyle döndürürse de yakala.
+    if raw_value is None:
+        for key, candidate in horse.items():
+            if "agf" in str(key).lower() and candidate not in (None, "", "-", "—") and not isinstance(candidate, (dict, list, tuple)):
+                raw_value = candidate
+                break
 
     value = display_value(raw_value)
     if value in ("", "-", "—", "None", "null"):
         return "-"
 
-    # Kaynak yüzde işaretini zaten veriyorsa tekrarlama.
-    value = str(value).strip()
+    value = str(value).strip().replace(",", ".")
     if value.startswith("%"):
         return value
+    # Oran 0-1 aralığında geldiyse yüzdeye çevir; 14.42 gibi değerleri koru.
+    try:
+        numeric = float(value)
+        if 0 < numeric <= 1:
+            value = f"{numeric * 100:.2f}".rstrip("0").rstrip(".")
+    except (TypeError, ValueError):
+        pass
     return f"%{value}"
 
 
@@ -4438,7 +4478,7 @@ else:
     rating_results = calculate_rating_cached(_ranking_input, selected_race, _analysis_cache_buster)
     rating_by_index = {item["horse_index"]: item for item in rating_results}
 
-    # REYTİNG TEŞHİS TABLOSU: gerçek motor ara puanlarını ve eksik bileşenleri gösterir.
+    # REYTİNG TEŞHİS TABLOSU: kullanıcı tıklayınca açılır; başlangıçta kapalıdır.
     # Yalnızca görüntüleme amaçlıdır; REYTİNG hesabını veya sıralamayı değiştirmez.
     with st.expander("🔎 REYTİNG BİLEŞEN TEŞHİSİ — ara puanlar ve eksik veriler", expanded=False):
         _rating_debug_rows = []
@@ -4693,7 +4733,7 @@ else:
     display_columns = [
         "No", "At İsmi", "Yaş", "Orijin (Baba-Anne)", "Kilo", "Jokey",
         "Sahip / Antrenör", "St", "HP", "Son 6 Y.", "KGS", "s20", "EİD", "Gny",
-        "BİZİM SKOR", "GÜÇ", "AGF", "REYTİNG", "GÜNCEL SINIF",
+        "AGF", "GÜÇ", "BİZİM SKOR", "REYTİNG", "GÜNCEL SINIF",
         "SON GALOP", "SON KOŞU", "BU YIL KAZANÇ", "TOPLAM KAZANÇ",
     ]
     df = pd.DataFrame(table_rows)
@@ -4805,6 +4845,9 @@ else:
     .ag-theme-streamlit .ag-row .ag-cell {
         background: inherit !important;
         vertical-align: middle !important;
+        /* Satırlar arasında belirgin ama gözü yormayan ayırıcı çizgi. */
+        border-bottom: 1px solid #c7d0da !important;
+        box-shadow: inset 0 -1px 0 rgba(255,255,255,.55);
     }
     .ag-theme-streamlit .ag-row .ag-cell.ri-left-centered-cell {
         display: flex !important;
@@ -5979,7 +6022,7 @@ else:
             root.style.display = 'flex';
             root.style.alignItems = 'center';
             root.style.justifyContent = 'center';
-            root.style.padding = '2px 3px';
+            root.style.padding = '0';
             root.style.boxSizing = 'border-box';
             root.style.overflow = 'hidden';
 
@@ -5993,26 +6036,28 @@ else:
             }
 
             let bg = '#b4232f';
+            let border = '#8f1722';
             let fg = '#ffffff';
             if (value >= 85) {
-                bg = '#285b38'; fg = '#ffffff';
+                bg = '#285b38'; border = '#173d25'; fg = '#ffffff';
             } else if (value >= 68) {
-                bg = '#d97706'; fg = '#ffffff';
+                bg = '#d97706'; border = '#a65305'; fg = '#ffffff';
             } else if (value >= 55) {
-                bg = '#e3bd32'; fg = '#171717';
+                bg = '#e3bd32'; border = '#b38e13'; fg = '#171717';
             }
 
             const badge = document.createElement('div');
             badge.textContent = value.toFixed(1);
             badge.style.width = '100%';
             badge.style.minWidth = '0';
-            badge.style.height = '30px';
+            badge.style.height = '100%';
+            badge.style.minHeight = '32px';
             badge.style.display = 'flex';
             badge.style.alignItems = 'center';
             badge.style.justifyContent = 'center';
             badge.style.boxSizing = 'border-box';
-            badge.style.border = '2px solid rgba(0,0,0,.22)';
-            badge.style.borderRadius = '4px';
+            badge.style.border = '1px solid ' + border;
+            badge.style.borderRadius = '2px';
             badge.style.background = bg;
             badge.style.color = fg;
             badge.style.fontWeight = '950';
@@ -6040,7 +6085,7 @@ else:
                 return x-y;
             }
         """),
-        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0'};}")
+        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'0',overflow:'hidden'};}")
     )
     gb.configure_column(
         "REYTİNG", width=90, minWidth=84, maxWidth=96,
