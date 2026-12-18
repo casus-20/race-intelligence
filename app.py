@@ -6163,8 +6163,8 @@ else:
 
 st.markdown("---")
 st.markdown(
-    f"**REYTİNG MOTORU:** Ortak Rakip+Kilo %35 • Kilo Uyumu %5 • Güncel Form %25 • "
-    f"Pist/Mesafe %15 • Sınıf Uyumu %20 • Toplam %100 • Seçili koşu: {race_number}. koşu",
+    f"**REYTİNG MOTORU:** Ortak Rakip+Kilo %25 • Kilo Uyumu %15 • Güncel Form %20 • "
+    f"Pist/Mesafe %15 • Sınıf Uyumu %25 • Toplam %100 • Seçili koşu: {race_number}. koşu",
 )
 st.caption(
     "REYTİNG yalnızca beş aktif bileşeni ve hedef yarış tarihinden önceki geçmiş yarışları kullanır; Normalize Derece, Galop/Hazırlık, Tempo ve Ham Hız puana katılmaz. Aynı günkü sonuç hesaba girmez."
