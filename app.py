@@ -4621,6 +4621,22 @@ else:
             "Antrenör": trainer or "-",
         })
 
+    # GÜÇ PUANI yarış içi normalize edilir: bu koşudaki en yüksek ham
+    # birleşik puan 100 olur; diğer atlar aynı oranda ölçeklenir.
+    _valid_power_scores = [
+        float(row["_power_score"])
+        for row in table_rows
+        if row.get("_power_score") is not None
+    ]
+    _max_race_power = max(_valid_power_scores) if _valid_power_scores else None
+    if _max_race_power is not None and _max_race_power > 0:
+        for _row in table_rows:
+            _raw_power = _row.get("_power_score")
+            _row["_power_score"] = (
+                round(max(0.0, min(100.0, float(_raw_power) / _max_race_power * 100.0)), 1)
+                if _raw_power is not None else None
+            )
+
     # KRİTİK: Ana tablo sırası TJK bülteninden gelen horses listesidir.
     # At numarasına, skora veya analiz rank'ına göre yeniden sıralama YOK.
     # _horse_index bülten sırasını temsil eder.
@@ -4817,20 +4833,22 @@ else:
             nameLine.style.width = '100%';
             nameLine.style.minWidth = '0';
             nameLine.style.height = '25px';
-            nameLine.style.padding = '0 34px 0 4px';
+            nameLine.style.padding = '0 33px 0 5px';
             nameLine.style.boxSizing = 'border-box';
             nameLine.style.overflow = 'hidden';
             nameLine.style.whiteSpace = 'nowrap';
 
             const base = document.createElement('span');
             base.textContent = parts.length ? parts[0] : '';
-            base.style.color = '#111827';
+            base.style.color = '#ffffff';
             base.style.fontWeight = '950';
-            base.style.fontSize = '12px';
+            base.style.fontSize = '13px';
             base.style.whiteSpace = 'nowrap';
             base.style.overflow = 'hidden';
-            base.style.textOverflow = 'ellipsis';
+            base.style.textOverflow = 'clip';
             base.style.minWidth = '0';
+            base.style.textShadow = '1px 1px 2px #111827, -1px -1px 1px #111827';
+            base.style.flex = '0 1 auto';
             nameLine.appendChild(base);
 
             const result = String((params.data && params.data._race_finish) || '').trim();
@@ -4844,15 +4862,15 @@ else:
                 const m = result.match(/^\((.*?)\)$/);
                 if (m) {
                     const l = document.createElement('span');
-                    l.textContent = '('; l.style.color = '#123b70';
+                    l.textContent = '('; l.style.color = '#ffffff'; l.style.textShadow = '1px 1px 2px #111827';
                     const v = document.createElement('span');
-                    v.textContent = m[1]; v.style.color = '#123b70'; v.style.fontWeight = '950';
+                    v.textContent = m[1]; v.style.color = '#ffffff'; v.style.fontWeight = '950'; v.style.textShadow = '1px 1px 2px #111827';
                     const rr = document.createElement('span');
-                    rr.textContent = ')'; rr.style.color = '#123b70';
+                    rr.textContent = ')'; rr.style.color = '#ffffff'; rr.style.textShadow = '1px 1px 2px #111827';
                     wrap.appendChild(l); wrap.appendChild(v); wrap.appendChild(rr);
                 } else {
                     wrap.textContent = result;
-                    wrap.style.color = '#123b70';
+                    wrap.style.color = '#ffffff'; wrap.style.textShadow = '1px 1px 2px #111827';
                 }
                 nameLine.appendChild(wrap);
             }
@@ -4866,7 +4884,7 @@ else:
                 badge.style.top = '50%';
                 badge.style.transform = 'translateY(-50%)';
                 badge.style.zIndex = '2';
-                badge.style.minWidth = '29px';
+                badge.style.minWidth = '27px';
                 badge.style.padding = '2px 3px';
                 badge.style.boxSizing = 'border-box';
                 badge.style.textAlign = 'center';
@@ -5666,7 +5684,7 @@ else:
 
     # Sabit sütunlar.
     gb.configure_column("No", header_name="No", pinned="left", width=62, minWidth=55, maxWidth=75, type=["numericColumn"], cellStyle=JsCode("function(params){return {color:'#000000',fontWeight:'900'};}"))
-    gb.configure_column("At İsmi", header_name="At İsmi", pinned="left", width=145, minWidth=145, maxWidth=145, resizable=False, cellRenderer=horse_name_renderer, cellClass="ri-left-centered-cell")
+    gb.configure_column("At İsmi", header_name="At İsmi", pinned="left", width=205, minWidth=190, maxWidth=220, resizable=False, cellRenderer=horse_name_renderer, cellClass="ri-left-centered-cell")
     gb.configure_column("Yaş", width=55, minWidth=55, maxWidth=55, resizable=False, cellStyle=JsCode("function(params){return {color:'#000000',fontWeight:'900'};}"), cellClass="ri-left-centered-cell")
     gb.configure_column("Orijin (Baba-Anne)", width=165, minWidth=165, maxWidth=165, resizable=False, cellRenderer=origin_renderer, cellClass="ri-left-centered-cell")
     gb.configure_column("Kilo", width=75, minWidth=75, maxWidth=75, resizable=False, cellRenderer=weight_renderer, cellClass="ri-left-centered-cell")
