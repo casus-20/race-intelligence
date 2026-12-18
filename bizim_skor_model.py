@@ -1,13 +1,11 @@
-"""BİZİM SKOR — sabit 5 bileşenli kural motoru.
+"""BİZİM SKOR — 5 bileşenli, ağırlıklı ve 500 puanlık sabit kural motoru.
 
-Bileşenler (toplam en çok 450 puan):
-- Koşu Şartı Uyumu: 0-100. Geçmişte koşulan her yarış grubunun (taban puan x
-  bitiriş katsayısı) ortalaması alınır; gruplar bugünkü koşunun sınıfına
-  yakınlıklarına göre ağırlıklandırılıp ortalanır. Toplanmaz, tavanı 100'dür.
-- Pist / Mesafe: 0-100
-- Pist Performansı: 0-100
-- Güncel Form: 0-100
-- Start / Kulvar: 0-50
+Ham bileşenlerin her biri 0-100 aralığındadır. Toplam katkı ağırlıkları:
+- Koşu Şartı Uyumu: %25 (125 puan)
+- Pist / Mesafe: %20 (100 puan)
+- Pist Performansı: %25 (125 puan)
+- Güncel Form: %25 (125 puan)
+- Start / Kulvar: %5 (25 puan)
 
 Öğrenme ve AUC yoktur; disk arşivi veya ekran görüntüsü mekanizması yoktur.
 Atın yalnızca 1 geçmiş yarışı olsa bile mevcut verilerle skor hesaplanır.
@@ -155,6 +153,33 @@ def _place(r):
 
 def _dist(r):
     return _num(_first(r, ["distance", "msf", "mesafe", "Msf"], None))
+
+
+_GATE_KEYS = [
+    "gate", "gateNo", "gate_no", "draw", "drawNo", "draw_no",
+    "stall", "stallNo", "stall_no", "barrier", "barrierNo",
+    "startNumber", "start_number", "startingGate", "starting_gate",
+    "kulvar", "Kulvar", "kulvarNo", "kulvar_no", "startGate",
+    "start_gate", "box", "boxNo"
+]
+
+
+def _gate(r):
+    """Geçmiş yarış kaydındaki kulvarı iç içe alanlarda da arar."""
+    return _num(_first(r, _GATE_KEYS, None))
+
+
+def _direct_gate(r):
+    """Bugünkü at kulvarını yalnızca doğrudan kayıttan okur; geçmişe düşmez."""
+    if not isinstance(r, dict):
+        return None
+    for key in _GATE_KEYS:
+        value = r.get(key)
+        if value not in (None, "", "-") and not isinstance(value, (dict, list)):
+            parsed = _num(value)
+            if parsed is not None:
+                return parsed
+    return None
 
 
 def _class(r):
@@ -325,13 +350,35 @@ def _condition_group_scores(prior):
 
 
 def calculate_condition_score(prior, today_condition=""):
-    """Koşu şartı uyumu: tüm geçerli geçmiş yarışların sınıf puanları toplamı.
+    """Geçmiş sınıf performansını ve bugünkü koşunun sınıf taban puanını birleştirir.
 
-    Bilerek ortalama alınmaz ve 0-100 aralığına kırpılmaz; toplam puan
-    geçmiş yarış sayısıyla artabilir.
+    Bugünkü yarış henüz koşulmadığı için bitiriş katsayısı uygulanmaz; bugünkü
+    koşunun sınıf taban puanı bir değerlendirme girdisi olarak eklenir.
+    Geçmiş yarışlarda sınıf taban puanı x bitiriş katsayısı kullanılır.
+    Bileşen 0-100 aralığında tutulur.
     """
-    sums = _condition_group_scores(prior)
-    return sum(sums.values()), sums
+    values = []
+    groups = {}
+    for r in prior:
+        group = normalize_race_group(_class(r))
+        base = class_base_points(group)
+        ff = finish_factor(_place(r))
+        if not group or base <= 0 or ff is None:
+            continue
+        value = base * ff
+        values.append(value)
+        groups.setdefault(group, []).append(value)
+
+    # Bugünkü koşunun sınıfı da puanlamaya dahil edilir.
+    today_group = normalize_race_group(today_condition)
+    today_base = class_base_points(today_condition)
+    if today_group and today_base > 0:
+        values.append(today_base)
+        groups.setdefault(today_group, []).append(today_base)
+
+    score = (sum(values) / len(values)) if values else 0.0
+    group_means = {g: sum(v) / len(v) for g, v in groups.items() if v}
+    return max(0.0, min(100.0, score)), group_means
 
 
 def _distance_coeff(diff):
@@ -400,6 +447,72 @@ def score_guncel_form(prior):
     return max(0.0, min(100.0, 100.0 * sum(vals) / sum(used)))
 
 
+def _start_finish_points(place):
+    """Start/kulvar bileşeninin bitiriş puanı: 1.=30, 2.=25, 3.=20, 4.=15, sonrası=10."""
+    p = _place({"place": place})
+    if p is None:
+        return None
+    p = int(p)
+    if p == 1:
+        return 30.0
+    if p == 2:
+        return 25.0
+    if p == 3:
+        return 20.0
+    if p == 4:
+        return 15.0
+    return 10.0
+
+
+def score_start_kulvar(prior, target, today_gate):
+    """Son 6 yarıştan, bugünkü mesafeye göre kulvar uyumunu tahmin eder.
+
+    - Yalnızca hedef tarihten önceki geçmiş yarışlar verilir.
+    - Son 6 yarış incelenir; bugünkü mesafenin en fazla 100 m uzağındaki
+      yarışlar kullanılır.
+    - Mesafe aynıysa tam, 1-50 m farkta %75, 51-100 m farkta %50 ağırlık verilir.
+    - Geçmişteki başarılı kulvardan bugünkü kulvar daha dışarıdaysa (daha büyük
+      numara), her ek kulvar için 1 temel puan düşülür. Bugünkü kulvar daha
+      içeride/eşitse geçmiş bitiriş puanı düşürülmez.
+    - Ağırlıklı ortalama 30 puan üzerinden 0-100'e çevrilir.
+    """
+    td = _dist(target)
+    tg = _num(today_gate)
+    if td is None or tg is None:
+        return 0.0
+
+    rows = sorted(prior, key=lambda r: (_row_date(r) or date.min), reverse=True)[:6]
+    weighted_points = []
+    weights = []
+    for r in rows:
+        rd = _dist(r)
+        rg = _gate(r)
+        place = _place(r)
+        base = _start_finish_points(place)
+        if rd is None or rg is None or base is None:
+            continue
+        diff = abs(rd - td)
+        if diff > 100:
+            continue
+        if diff == 0:
+            distance_weight = 1.0
+        elif diff <= 50:
+            distance_weight = 0.75
+        else:
+            distance_weight = 0.50
+
+        # Dış kulvara doğru geçişte geçmiş kulvar başarısına mesafe farkı kadar
+        # temkinli ceza uygulanır. İçeri doğru geçişte ceza uygulanmaz.
+        outward_shift = max(0.0, tg - rg)
+        adjusted = max(10.0, base - outward_shift)
+        weighted_points.append(adjusted * distance_weight)
+        weights.append(distance_weight)
+
+    if not weighted_points or not sum(weights):
+        return 0.0
+    average_points = sum(weighted_points) / sum(weights)
+    return max(0.0, min(100.0, (average_points / 30.0) * 100.0))
+
 
 
 def _current_values(horse, race):
@@ -417,46 +530,86 @@ def _current_values(horse, race):
     else:
         prior = []
 
-    cond_total, groups = calculate_condition_score(prior, target["condition"])
+    # Bugünkü start kulvarı öncelikle at kaydından, bulunamazsa yarış/meta
+    # bilgisinden okunur.
+    today_gate = _direct_gate(horse)
+    if today_gate is None:
+        today_gate = _direct_gate(race)
+    if today_gate is None:
+        today_gate = _direct_gate(meta)
+
+    cond_score, groups = calculate_condition_score(prior, target["condition"])
     return {
-        "kosu_sarti_uyumu": cond_total,
+        "kosu_sarti_uyumu": cond_score,
         "kosu_sarti_gruplari": groups,
         "pist_mesafe": score_pist_mesafe(prior, target),
         "pist_performansi": score_pist_performansi(prior, target),
         "guncel_form": score_guncel_form(prior),
+        "start_kulvar": score_start_kulvar(prior, target, today_gate),
     }
 
 
 def calculate_bizim_ranking(horses, race):
-    """Her atı, geçmiş yarış sayısından bağımsız olarak puanlar.
+    """Atları 5 bileşen ve tanımlı ağırlıklarla toplam 500 puan üzerinden sıralar.
 
-    Girdi sözlüklerini değiştirmez; yalnızca sonuç listesi döndürür.
+    Ham bileşenler 0-100 aralığındadır. Ağırlık çarpanları sırasıyla
+    1.25, 1.00, 1.25, 1.25 ve 0.25'tir.
+    Girdi sözlükleri değiştirilmez.
     """
     if not isinstance(horses, list) or not horses or not isinstance(race, dict):
         return []
+
+    weights = {
+        "01_kosu_sarti_uyumu": 1.25,  # %25 / 125 puan
+        "02_pist_mesafe": 1.00,       # %20 / 100 puan
+        "03_pist_performansi": 1.25,  # %25 / 125 puan
+        "06_guncel_form": 1.25,       # %25 / 125 puan
+        "05_start_kulvar": 0.25,      # %5 / 25 puan
+    }
     results = []
     for idx, h in enumerate(horses):
         if not isinstance(h, dict):
             continue
         vals = _current_values(h, race)
-        components = {
+        raw_components = {
             "01_kosu_sarti_uyumu": round(vals["kosu_sarti_uyumu"], 2),
             "02_pist_mesafe": round(vals["pist_mesafe"], 2),
             "03_pist_performansi": round(vals["pist_performansi"], 2),
             "06_guncel_form": round(vals["guncel_form"], 2),
+            "05_start_kulvar": round(vals["start_kulvar"], 2),
         }
-        score = round(sum(components.values()), 2)
+        components = {
+            key: round(min(100.0, max(0.0, raw_components[key])) * factor, 2)
+            for key, factor in weights.items()
+        }
+        score = round(min(500.0, sum(components.values())), 2)
         results.append({
-            "horse_index": idx, "score": score, "bizim_skor": score,
-            "label": "BİZİM SKOR", "components": components,
-            "condition_groups": {k: round(v, 2) for k, v in vals["kosu_sarti_gruplari"].items()},
+            "horse_index": idx,
+            "score": score,
+            "bizim_skor": score,
+            "label": "BİZİM SKOR",
+            "components": components,
+            "component_scores": raw_components,
+            "condition_groups": {
+                k: round(v, 2) for k, v in vals["kosu_sarti_gruplari"].items()
+            },
             "model": {
-                "method": "fixed_rule_no_learning",
+                "method": "fixed_rule_weighted_500",
                 "learning": False,
-                "max_total": None,
+                "max_total": 500,
+                "weights_percent": {
+                    "kosu_sarti_uyumu": 25,
+                    "pist_mesafe": 20,
+                    "pist_performansi": 25,
+                    "guncel_form": 25,
+                    "start_kulvar": 5,
+                },
                 "fixed_components": {
-                    "kosu_sarti_uyumu": "unbounded", "pist_mesafe": 100,
-                    "pist_performansi": 100, "guncel_form": 100,
+                    "kosu_sarti_uyumu": 125,
+                    "pist_mesafe": 100,
+                    "pist_performansi": 125,
+                    "guncel_form": 125,
+                    "start_kulvar": 25,
                 },
                 "minimum_prior_races": 0,
             },
