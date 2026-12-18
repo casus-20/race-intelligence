@@ -1124,11 +1124,20 @@ def get_horse_hp(
 def get_horse_agf(
     horse: Dict[str, Any],
 ) -> str:
+    """AGF değerini tabloda yüzde işaretiyle göster; ham oranı değiştirme."""
+    raw_value = horse.get("agf")
+    if raw_value in (None, ""):
+        raw_value = horse.get("AGF")
 
-    return display_value(
-        horse.get("agf")
-        or horse.get("AGF")
-    )
+    value = display_value(raw_value)
+    if value in ("", "-", "—", "None", "null"):
+        return "-"
+
+    # Kaynak yüzde işaretini zaten veriyorsa tekrarlama.
+    value = str(value).strip()
+    if value.startswith("%"):
+        return value
+    return f"%{value}"
 
 
 def get_horse_start(
@@ -1656,6 +1665,13 @@ def _last_six_form_and_surfaces(
     koşudan önce olan gerçek yarışlar en yeniden eskiye doğru alınır.
     """
     history = _rating_history_before_target(horse, target_date)
+    # Kaynağın döndürdüğü sıra veya cache sırası ne olursa olsun,
+    # gerçek yarışları hedef koşudan geriye doğru tarih bazında sırala.
+    history = sorted(
+        history,
+        key=lambda row: _rating_row_date(row) or date.min,
+        reverse=True,
+    )
     results: list[str] = []
     surfaces: list[str] = []
 
@@ -2346,7 +2362,12 @@ def _rating_history_before_target(
         if row_dt is not None and row_dt < target_dt:
             out.append(row)
 
-    out.sort(key=lambda r: _rating_row_date(r) or date.min, reverse=True)
+    # En yeni geçmiş yarış ilk sırada olmalı; TJK tarih metinlerini
+    # alfabetik değil gerçek takvim tarihi olarak karşılaştır.
+    out.sort(
+        key=lambda row: (_rating_row_date(row) is not None, _rating_row_date(row) or date.min),
+        reverse=True,
+    )
     return out
 
 def _rating_surface(value: Any) -> str:
