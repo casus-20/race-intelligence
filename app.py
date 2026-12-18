@@ -4683,10 +4683,17 @@ else:
     table_rows.sort(key=lambda row: int(row.get("_horse_index", 999999)))
 
     df = pd.DataFrame(table_rows)
+    # GÜÇ sayısal bir alan olarak görünür: başlığa tıklanarak artan/azalan sıralanabilir.
+    for _row in table_rows:
+        _row["GÜÇ"] = (
+            round(float(_row["_power_score"]), 1)
+            if _row.get("_power_score") is not None else None
+        )
+
     display_columns = [
         "No", "At İsmi", "Yaş", "Orijin (Baba-Anne)", "Kilo", "Jokey",
-        "Sahip / Antrenör", "St", "HP", "Son 6 Y.", "KGS", "s20", "EİD", "Gny", "AGF",
-        "BİZİM SKOR", "REYTİNG", "GÜNCEL SINIF",
+        "Sahip / Antrenör", "St", "HP", "Son 6 Y.", "KGS", "s20", "EİD", "Gny",
+        "BİZİM SKOR", "GÜÇ", "AGF", "REYTİNG", "GÜNCEL SINIF",
         "SON GALOP", "SON KOŞU", "BU YIL KAZANÇ", "TOPLAM KAZANÇ",
     ]
     df = pd.DataFrame(table_rows)
@@ -4840,7 +4847,7 @@ else:
             nameBand.style.alignItems = 'center';
             nameBand.style.width = '100%';
             nameBand.style.minWidth = '0';
-            nameBand.style.minHeight = '25px';
+            nameBand.style.minHeight = '31px';
             nameBand.style.boxSizing = 'border-box';
             nameBand.style.overflow = 'hidden';
             nameBand.style.borderRadius = '3px';
@@ -4852,17 +4859,17 @@ else:
                 ? Number(params.data._power_rank) : NaN;
             if (Number.isFinite(rawPower)) {
                 power = Math.max(0, Math.min(100, rawPower));
-                // İlk üç at: mat/koyu yeşil. Diğerleri sarı -> turuncu -> kırmızı.
-                if (Number.isFinite(powerRank) && powerRank <= 3) {
-                    fillColor = '#438747';
-                } else if (power >= 82) {
-                    fillColor = '#c5b85a';
+                // Kullanıcının belirlediği sabit güç aralıkları:
+                // 85-100 mat koyu yeşil, 68-85 turuncu,
+                // 55-68 sarı, 55 altı kırmızı.
+                if (power >= 85) {
+                    fillColor = '#285b38';
                 } else if (power >= 68) {
-                    fillColor = '#c99543';
-                } else if (power >= 54) {
-                    fillColor = '#c87545';
+                    fillColor = '#d97706';
+                } else if (power >= 55) {
+                    fillColor = '#e3bd32';
                 } else {
-                    fillColor = '#b94b4b';
+                    fillColor = '#b4232f';
                 }
             }
 
@@ -4884,7 +4891,7 @@ else:
             nameLine.style.alignItems = 'center';
             nameLine.style.width = '100%';
             nameLine.style.minWidth = '0';
-            nameLine.style.height = '25px';
+            nameLine.style.height = '31px';
             nameLine.style.padding = '0 33px 0 5px';
             nameLine.style.boxSizing = 'border-box';
             nameLine.style.overflow = 'hidden';
@@ -4894,7 +4901,7 @@ else:
             base.textContent = parts.length ? parts[0] : '';
             base.style.color = '#ffffff';
             base.style.fontWeight = '950';
-            base.style.fontSize = '13px';
+            base.style.fontSize = '15px';
             base.style.whiteSpace = 'nowrap';
             base.style.overflow = 'hidden';
             base.style.textOverflow = 'clip';
@@ -5914,7 +5921,7 @@ else:
 
             const scoreText = String(params.value == null ? '' : params.value);
             const digits = scoreText.replace(/[^0-9]/g, '').length;
-            const fontSize = digits >= 6 ? 13 : (digits >= 5 ? 14 : 15);
+            const fontSize = digits >= 6 ? 11 : (digits >= 5 ? 12 : 13);
             const isScoreCell = field === 'BİZİM SKOR' || field === 'REYTİNG';
             const badge = document.createElement('span');
             badge.textContent = scoreText;
@@ -5923,7 +5930,7 @@ else:
             badge.style.justifyContent = 'center';
             badge.style.boxSizing = 'border-box';
             badge.style.background = bg;
-            badge.style.border = '3px solid ' + border;
+            badge.style.border = '2px solid ' + border;
             badge.style.color = fg;
             badge.style.fontWeight = '900';
             badge.style.fontSize = fontSize + 'px';
@@ -5937,7 +5944,7 @@ else:
                 // Puan renkleri dikdörtgen hücre alanını doldurur; GÜNCEL SINIF dairesi korunur.
                 badge.style.width = '100%';
                 badge.style.height = '100%';
-                badge.style.minHeight = '30px';
+                badge.style.minHeight = '28px';
                 badge.style.borderRadius = '4px';
                 root.style.padding = '1px 2px';
             } else {
@@ -5956,10 +5963,90 @@ else:
     }
     """)
 
-    gb.configure_column("BİZİM SKOR", width=120, minWidth=110, cellRenderer=_score_circle_renderer,
-                        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0'};}"))
-    gb.configure_column("REYTİNG", width=120, minWidth=110, cellRenderer=_score_circle_renderer,
-                        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0'};}"))
+    gb.configure_column(
+        "BİZİM SKOR", width=94, minWidth=88, maxWidth=100,
+        cellRenderer=_score_circle_renderer,
+        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0',overflow:'hidden'};}")
+    )
+
+    # GÜÇ: gerçek sayısal hücre; başlığa tıklayarak güç puanına göre sıralanır.
+    _power_bar_renderer = JsCode(r"""
+    class PowerBarRenderer {
+        init(params) {
+            const root = document.createElement('div');
+            root.style.width = '100%';
+            root.style.height = '100%';
+            root.style.display = 'flex';
+            root.style.alignItems = 'center';
+            root.style.justifyContent = 'center';
+            root.style.padding = '2px 3px';
+            root.style.boxSizing = 'border-box';
+            root.style.overflow = 'hidden';
+
+            const raw = params.value;
+            const value = (raw === null || raw === undefined || raw === '') ? NaN : Number(raw);
+            if (!Number.isFinite(value)) {
+                root.textContent = '—';
+                root.style.fontWeight = '800';
+                this.eGui = root;
+                return;
+            }
+
+            let bg = '#b4232f';
+            let fg = '#ffffff';
+            if (value >= 85) {
+                bg = '#285b38'; fg = '#ffffff';
+            } else if (value >= 68) {
+                bg = '#d97706'; fg = '#ffffff';
+            } else if (value >= 55) {
+                bg = '#e3bd32'; fg = '#171717';
+            }
+
+            const badge = document.createElement('div');
+            badge.textContent = value.toFixed(1);
+            badge.style.width = '100%';
+            badge.style.minWidth = '0';
+            badge.style.height = '30px';
+            badge.style.display = 'flex';
+            badge.style.alignItems = 'center';
+            badge.style.justifyContent = 'center';
+            badge.style.boxSizing = 'border-box';
+            badge.style.border = '2px solid rgba(0,0,0,.22)';
+            badge.style.borderRadius = '4px';
+            badge.style.background = bg;
+            badge.style.color = fg;
+            badge.style.fontWeight = '950';
+            badge.style.fontSize = '13px';
+            badge.style.whiteSpace = 'nowrap';
+            badge.style.overflow = 'hidden';
+            root.appendChild(badge);
+            this.eGui = root;
+        }
+        getGui() { return this.eGui; }
+        refresh() { return false; }
+    }
+    """)
+    gb.configure_column(
+        "GÜÇ", header_name="GÜÇ", width=88, minWidth=82, maxWidth=96,
+        sortable=True, filter="agNumberColumnFilter",
+        cellRenderer=_power_bar_renderer,
+        comparator=JsCode(r"""
+            function(a,b) {
+                var x = (a === null || a === undefined || a === '') ? null : Number(a);
+                var y = (b === null || b === undefined || b === '') ? null : Number(b);
+                if (x === null && y === null) return 0;
+                if (x === null) return 1;
+                if (y === null) return -1;
+                return x-y;
+            }
+        """),
+        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0'};}")
+    )
+    gb.configure_column(
+        "REYTİNG", width=90, minWidth=84, maxWidth=96,
+        cellRenderer=_score_circle_renderer,
+        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0',overflow:'hidden'};}")
+    )
     # GÜNCEL SINIF sıralaması: negatiflerde 0'a en yakın negatiften başlayarak,
     # ardından daha düşük negatifler; sonra 0 ve pozitifler küçükten büyüğe.
     # Örnek: -1, -5, -7, -8, +1, +3, +20
