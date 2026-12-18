@@ -4540,9 +4540,44 @@ else:
         rating_result = rating_by_index.get(horse_index, {})
         rating_score = rating_result.get("score", "—")
 
+        # GÜÇ PUANI: üç mevcut motorun ortak 0-100 ölçeğinde birleşimi.
+        # BİZİM SKOR 500 üzerinden gelir; REYTİNG zaten 0-100'dür.
+        # GÜNCEL SINIF farkında 0 nötr kabul edilir (50), pozitif/negatif
+        # farklar aynı ölçekte yukarı/aşağı taşınır. Eksik bileşen uydurulmaz;
+        # yalnızca mevcut bileşenlerin ağırlıkları kendi içinde normalize edilir.
+        def _power_num(value):
+            if value is None or isinstance(value, bool):
+                return None
+            try:
+                parsed = float(str(value).strip().replace("+", "").replace(",", "."))
+                return parsed if math.isfinite(parsed) else None
+            except Exception:
+                return None
+
+        _power_parts = []
+        _bizim_raw = _power_num(r.get("score"))
+        if _bizim_raw is not None:
+            _power_parts.append((max(0.0, min(100.0, _bizim_raw / 5.0)), 0.45))
+
+        _rating_raw = _power_num(rating_score)
+        if _rating_raw is not None:
+            _power_parts.append((max(0.0, min(100.0, _rating_raw)), 0.35))
+
+        _class_diff = _power_num(current_class_result.get("difference"))
+        if _class_diff is not None:
+            _class_power = max(0.0, min(100.0, 50.0 + _class_diff))
+            _power_parts.append((_class_power, 0.20))
+
+        _power_weight = sum(weight for _, weight in _power_parts)
+        _power_score = (
+            round(sum(value * weight for value, weight in _power_parts) / _power_weight, 1)
+            if _power_weight > 0 else None
+        )
+
         table_rows.append({
             "_horse_index": horse_index,
             "_horse_no": int(get_horse_number(horse, horse_index + 1)),
+            "_power_score": _power_score,
             "_rank": int(r["rank"]) if str(r["rank"]).isdigit() else 999999,
             # No = TJK'nın gerçek programdaki AT NUMARASI.
             # Analiz sırası ile at numarasını birbirine karıştırma.
@@ -4611,6 +4646,7 @@ else:
     df_grid = df_display.copy()
     df_grid["_race_finish"] = df["_race_finish"].values
     df_grid["_horse_index"] = df["_horse_index"].values
+    df_grid["_power_score"] = df["_power_score"].values
     df_grid["_last_surface"] = [
         str((((horses[int(hidx)].get("_last_race") or {}).get("surface")) or ((horses[int(hidx)].get("_last_race") or {}).get("pist")) or ""))
         if str(hidx).strip().lstrip("-").isdigit() and 0 <= int(hidx) < len(horses) and isinstance(horses[int(hidx)], dict) else ""
@@ -4790,6 +4826,53 @@ else:
                 span.style.display = 'block';
                 span.style.fontSize = '12px';
                 root.appendChild(span);
+            }
+
+            // Güç çubuğu mevcut At İsmi hücresinin içinde gösterilir;
+            // yeni sütun eklenmez, at adı ve yarış sonucu korunur.
+            const rawPowerValue = params.data ? params.data._power_score : null;
+            const rawPower = (rawPowerValue === null || rawPowerValue === undefined || rawPowerValue === '')
+                ? NaN : Number(rawPowerValue);
+            if (Number.isFinite(rawPower)) {
+                const power = Math.max(0, Math.min(100, rawPower));
+                const powerLine = document.createElement('div');
+                powerLine.style.display = 'flex';
+                powerLine.style.alignItems = 'center';
+                powerLine.style.gap = '4px';
+                powerLine.style.width = '100%';
+                powerLine.style.minWidth = '0';
+                powerLine.style.marginTop = '2px';
+                powerLine.style.boxSizing = 'border-box';
+
+                const track = document.createElement('div');
+                track.style.flex = '1 1 auto';
+                track.style.height = '5px';
+                track.style.minWidth = '12px';
+                track.style.background = '#d1d5db';
+                track.style.borderRadius = '5px';
+                track.style.overflow = 'hidden';
+
+                const fill = document.createElement('div');
+                fill.style.width = power + '%';
+                fill.style.height = '100%';
+                fill.style.borderRadius = '5px';
+                fill.style.background = power >= 80 ? '#16a34a' :
+                    (power >= 65 ? '#2563eb' : (power >= 45 ? '#d97706' : '#dc2626'));
+                track.appendChild(fill);
+
+                const label = document.createElement('span');
+                label.textContent = power.toFixed(1);
+                label.style.flex = '0 0 28px';
+                label.style.textAlign = 'right';
+                label.style.fontSize = '9px';
+                label.style.lineHeight = '10px';
+                label.style.fontWeight = '900';
+                label.style.color = power >= 80 ? '#15803d' :
+                    (power >= 65 ? '#1d4ed8' : (power >= 45 ? '#b45309' : '#b91c1c'));
+
+                powerLine.appendChild(track);
+                powerLine.appendChild(label);
+                root.appendChild(powerLine);
             }
             this.eGui = root;
         }
@@ -5436,7 +5519,7 @@ else:
     selected_horse = None
 
     grid_options = {
-        "rowHeight": 52,
+        "rowHeight": 60,
         "headerHeight": 38,
         "domLayout": "autoHeight",
         "suppressRowClickSelection": True,
