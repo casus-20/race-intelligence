@@ -1711,6 +1711,13 @@ def _last_six_form_and_surfaces(
 
     if not results:
         return "-", ""
+
+    # Son 6 için hangi yarışların seçileceği önce en yeni -> en eski
+    # sırasıyla belirlenir. Tabloda ise TJK programındaki gösterim gibi
+    # en eski -> en yeni (ters) sırada yazılır. Pist dizisi de aynı anda
+    # ters çevrilir ki her sonucun rengi doğru pistle eşleşsin.
+    results.reverse()
+    surfaces.reverse()
     return "".join(results), "|".join(surfaces)
 
 
