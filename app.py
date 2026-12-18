@@ -1080,35 +1080,45 @@ def _weight_parts(value: Any) -> tuple[str, str]:
     return base, rest
 
 
+def _horse_value_anycase(horse: Dict[str, Any], keys) -> Any:
+    """TJK alanlarını büyük/küçük harf farkından bağımsız bulur."""
+    wanted = {str(key).casefold().replace("İ", "i") for key in keys}
+    for key, value in horse.items():
+        normalized = str(key).casefold().replace("İ", "i")
+        if normalized in wanted and value not in (None, "", "-", "—"):
+            return value
+    return None
+
+
 def get_horse_weight(
     horse: Dict[str, Any],
 ) -> str:
-    raw_weight = (
-        horse.get("siklet")
-        or horse.get("Sıklet")
-        or horse.get("weight")
-        or horse.get("carriedWeight")
-        or horse.get("carried_weight")
+    raw_weight = _horse_value_anycase(
+        horse, ("siklet", "weight", "carriedWeight", "carried_weight", "kilo")
     )
     base, extra = _weight_parts(raw_weight)
 
-    # Bazı TJK yanıtlarında fazla kilo, ana kilo metninden ayrı alanlarda gelir.
-    # Ana alanda zaten + değer varsa ikinci kez ekleme.
+    # TJK fazla kiloyu bazı program sürümlerinde sıkletten ayrı alanlarda verir.
+    # Alan adlarını case-insensitive kontrol et; sıklette zaten + varsa tekrarlama.
     if not extra:
-        for key in (
-            "fazlaKilo", "fazla_kilo", "fazla kilo", "extraWeight",
-            "extra_weight", "additionalWeight", "additional_weight",
-            "overWeight", "over_weight", "overweight",
-        ):
-            candidate = horse.get(key)
-            if candidate in (None, "", "-", 0, 0.0, "0", "0.0"):
-                continue
-            candidate_text = display_value(candidate, "").strip()
-            match = re.search(r"[+]?\s*(\d+(?:[.,]\d+)?)", candidate_text)
+        extra_value = _horse_value_anycase(
+            horse,
+            (
+                "fazlaKilo", "fazla_kilo", "fazla kilo", "fazlaKg", "fazla_kg",
+                "fazla kg", "fazlaSiklet", "fazla_siklet", "fazla siklet",
+                "extraWeight", "extra_weight", "extraKg", "extra_kg",
+                "additionalWeight", "additional_weight", "overWeight",
+                "over_weight", "overweight", "kiloFarki", "kilo_farki",
+            ),
+        )
+        if extra_value not in (None, "", "-", 0, 0.0, "0", "0.0"):
+            candidate_text = display_value(extra_value, "").strip()
+            match = re.search(r"[+] ?\s*(\d+(?:[.,]\d+)?)", candidate_text)
+            if not match:
+                match = re.search(r"(\d+(?:[.,]\d+)?)", candidate_text)
             if match:
                 number = match.group(1).replace(",", ".")
                 extra = "+" + number
-                break
 
     return f"{base}\n{extra}" if extra else base
 
@@ -1148,36 +1158,44 @@ def get_horse_hp(
 def get_horse_agf(
     horse: Dict[str, Any],
 ) -> str:
-    """TJK at kaydındaki AGF alanını yüzde biçiminde gösterir."""
-    raw_value = None
-    for key in ("agf", "AGF", "agfOrani", "agf_orani", "agfRate", "agf_rate", "agfYuzde", "agf_yuzde"):
-        candidate = horse.get(key)
-        if candidate not in (None, "", "-", "—") and not isinstance(candidate, (dict, list, tuple)):
-            raw_value = candidate
-            break
-
-    # Servis alan adını farklı harf büyüklüğüyle döndürürse de yakala.
+    """TJK AGF yüzdesini seçer; AGF sıralaması ve Ganyan oranını karıştırmaz."""
+    # Önce doğrudan AGF alanını kullan. AGF1 yalnızca eski TJK JSON sürümlerinde
+    # yedek alandır; her zaman ilk tercih edilmesi bazı koşularda hatalı %100
+    # gösterimine yol açabiliyor.
+    raw_value = _horse_value_anycase(
+        horse,
+        ("agf", "agfOrani", "agf_orani", "agfRate", "agf_rate", "agfYuzde", "agf_yuzde", "AGF1"),
+    )
     if raw_value is None:
+        # AGF adını taşıyan alternatif scalar alanları tara; GNY/odds alanlarına
+        # kesinlikle geri düşme.
         for key, candidate in horse.items():
-            if "agf" in str(key).lower() and candidate not in (None, "", "-", "—") and not isinstance(candidate, (dict, list, tuple)):
+            key_norm = str(key).casefold()
+            if "agf" in key_norm and candidate not in (None, "", "-", "—") and not isinstance(candidate, (dict, list, tuple, bool)):
                 raw_value = candidate
                 break
 
-    value = display_value(raw_value)
-    if value in ("", "-", "—", "None", "null"):
+    if raw_value is None or isinstance(raw_value, bool):
         return "-"
 
-    value = str(value).strip().replace(",", ".")
-    if value.startswith("%"):
-        return value
-    # Oran 0-1 aralığında geldiyse yüzdeye çevir; 14.42 gibi değerleri koru.
+    # TJK bazı yayınlarda AGF'yi '13.28(3)' biçiminde verir. Parantez içi
+    # sıralamadır; tabloda yalnızca gerçek yüzde gösterilir.
+    text_value = str(raw_value).strip().replace(",", ".")
+    match = re.search(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)", text_value)
+    if not match:
+        return "-"
     try:
-        numeric = float(value)
-        if 0 < numeric <= 1:
-            value = f"{numeric * 100:.2f}".rstrip("0").rstrip(".")
+        numeric = float(match.group(0))
     except (TypeError, ValueError):
-        pass
-    return f"%{value}"
+        return "-"
+    if not math.isfinite(numeric) or numeric < 0 or numeric > 100:
+        return "-"
+
+    # 0-1 aralığındaki kesirli oranlar yüzdeye çevrilir. Tam 1 değeri 1%
+    # olarak korunur; aksi halde AGF1=1 olan at yanlışlıkla %100 görünür.
+    if 0 < numeric < 1:
+        numeric *= 100
+    return f"%{numeric:.2f}".rstrip("0").rstrip(".")
 
 
 def get_horse_start(
@@ -5256,7 +5274,7 @@ else:
             root.style.lineHeight = '1.0';
 
             const v = String(params.value ?? '').trim();
-            const m = v.match(/^(.*?)(?:\s*(\+\s*\d+(?:[.,]\d+)?))\s*$/);
+            const m = v.match(/^([\s\S]*?)(?:\s*(\+\s*\d+(?:[.,]\d+)?))\s*$/);
 
             const base = document.createElement('span');
             base.textContent = m ? m[1].trim() : v;
@@ -5931,8 +5949,8 @@ else:
                     border = '#d6a900';
                     fg = '#111111';
                 }
-                // Son yazı rengi kuralı: negatif kırmızı, pozitif beyaz, sıfır normal.
-                if (value < 0) fg = '#ff0000';
+                // Kırmızı/mor/yeşil dolgularda yazı kontrast için beyaz; sarı dolgu siyah.
+                if (value < 0) fg = (bg === '#f3c84b') ? '#111111' : '#ffffff';
                 else if (value > 0) fg = '#ffffff';
                 else fg = '#111111';
             }
