@@ -4766,7 +4766,6 @@ else:
             root.style.height = '100%';
             root.style.display = 'flex';
             root.style.flexDirection = 'column';
-            root.style.alignItems = 'flex-start';
             root.style.justifyContent = 'center';
             root.style.textAlign = 'left';
             root.style.overflow = 'hidden';
@@ -4774,45 +4773,115 @@ else:
             root.style.boxSizing = 'border-box';
 
             const parts = String(params.value ?? '').split(/\r?\n/).filter(x => x !== '');
+            const rawPowerValue = params.data ? params.data._power_score : null;
+            const rawPower = (rawPowerValue === null || rawPowerValue === undefined || rawPowerValue === '')
+                ? NaN : Number(rawPowerValue);
+
+            const nameBand = document.createElement('div');
+            nameBand.style.position = 'relative';
+            nameBand.style.display = 'flex';
+            nameBand.style.alignItems = 'center';
+            nameBand.style.width = '100%';
+            nameBand.style.minWidth = '0';
+            nameBand.style.minHeight = '25px';
+            nameBand.style.boxSizing = 'border-box';
+            nameBand.style.overflow = 'hidden';
+            nameBand.style.borderRadius = '3px';
+            nameBand.style.background = '#202733';
+
+            let power = null;
+            let fillColor = '#657080';
+            if (Number.isFinite(rawPower)) {
+                power = Math.max(0, Math.min(100, rawPower));
+                fillColor = power >= 85 ? '#70e000' :
+                    (power >= 75 ? '#a3e635' :
+                    (power >= 65 ? '#facc15' : '#dc3030'));
+            }
+
+            const fill = document.createElement('div');
+            fill.style.position = 'absolute';
+            fill.style.left = '0';
+            fill.style.top = '0';
+            fill.style.bottom = '0';
+            fill.style.width = (power === null ? 0 : power) + '%';
+            fill.style.background = fillColor;
+            fill.style.opacity = '0.96';
+            fill.style.zIndex = '0';
+            nameBand.appendChild(fill);
+
             const nameLine = document.createElement('div');
+            nameLine.style.position = 'relative';
+            nameLine.style.zIndex = '1';
             nameLine.style.display = 'flex';
-            nameLine.style.alignItems = 'baseline';
+            nameLine.style.alignItems = 'center';
             nameLine.style.width = '100%';
             nameLine.style.minWidth = '0';
+            nameLine.style.height = '25px';
+            nameLine.style.padding = '0 34px 0 4px';
+            nameLine.style.boxSizing = 'border-box';
             nameLine.style.overflow = 'hidden';
             nameLine.style.whiteSpace = 'nowrap';
 
             const base = document.createElement('span');
             base.textContent = parts.length ? parts[0] : '';
-            base.style.color = '#d40000';
-            base.style.fontWeight = '900';
-            base.style.fontSize = '13px';
+            base.style.color = '#111827';
+            base.style.fontWeight = '950';
+            base.style.fontSize = '12px';
             base.style.whiteSpace = 'nowrap';
             base.style.overflow = 'hidden';
-            base.style.textOverflow = 'clip';
+            base.style.textOverflow = 'ellipsis';
+            base.style.minWidth = '0';
             nameLine.appendChild(base);
 
             const result = String((params.data && params.data._race_finish) || '').trim();
             if (result) {
                 const wrap = document.createElement('span');
-                wrap.style.marginLeft = '4px';
-                wrap.style.fontSize = '12px';
+                wrap.style.marginLeft = '3px';
+                wrap.style.fontSize = '11px';
                 wrap.style.fontWeight = '950';
                 wrap.style.whiteSpace = 'nowrap';
                 wrap.style.flex = '0 0 auto';
                 const m = result.match(/^\((.*?)\)$/);
                 if (m) {
-                    const l = document.createElement('span'); l.textContent = '('; l.style.color = '#1565c0';
-                    const v = document.createElement('span'); v.textContent = m[1]; v.style.color = '#126b2f'; v.style.fontWeight = '950';
-                    const rr = document.createElement('span'); rr.textContent = ')'; rr.style.color = '#1565c0';
+                    const l = document.createElement('span');
+                    l.textContent = '('; l.style.color = '#123b70';
+                    const v = document.createElement('span');
+                    v.textContent = m[1]; v.style.color = '#123b70'; v.style.fontWeight = '950';
+                    const rr = document.createElement('span');
+                    rr.textContent = ')'; rr.style.color = '#123b70';
                     wrap.appendChild(l); wrap.appendChild(v); wrap.appendChild(rr);
                 } else {
                     wrap.textContent = result;
-                    wrap.style.color = '#126b2f';
+                    wrap.style.color = '#123b70';
                 }
                 nameLine.appendChild(wrap);
             }
-            root.appendChild(nameLine);
+            nameBand.appendChild(nameLine);
+
+            if (power !== null) {
+                const badge = document.createElement('span');
+                badge.textContent = Math.round(power).toString();
+                badge.style.position = 'absolute';
+                badge.style.right = '3px';
+                badge.style.top = '50%';
+                badge.style.transform = 'translateY(-50%)';
+                badge.style.zIndex = '2';
+                badge.style.minWidth = '29px';
+                badge.style.padding = '2px 3px';
+                badge.style.boxSizing = 'border-box';
+                badge.style.textAlign = 'center';
+                badge.style.borderRadius = '6px';
+                badge.style.background = '#111827';
+                badge.style.color = '#ffffff';
+                badge.style.fontSize = '11px';
+                badge.style.lineHeight = '15px';
+                badge.style.fontWeight = '950';
+                badge.style.border = '1px solid ' + fillColor;
+                badge.style.boxShadow = '0 0 4px ' + fillColor;
+                nameBand.appendChild(badge);
+            }
+
+            root.appendChild(nameBand);
 
             for (let i = 1; i < parts.length; i++) {
                 const span = document.createElement('span');
@@ -4824,56 +4893,10 @@ else:
                 span.style.overflow = 'hidden';
                 span.style.textOverflow = 'clip';
                 span.style.display = 'block';
-                span.style.fontSize = '12px';
+                span.style.fontSize = '11px';
                 root.appendChild(span);
             }
 
-            // Güç çubuğu mevcut At İsmi hücresinin içinde gösterilir;
-            // yeni sütun eklenmez, at adı ve yarış sonucu korunur.
-            const rawPowerValue = params.data ? params.data._power_score : null;
-            const rawPower = (rawPowerValue === null || rawPowerValue === undefined || rawPowerValue === '')
-                ? NaN : Number(rawPowerValue);
-            if (Number.isFinite(rawPower)) {
-                const power = Math.max(0, Math.min(100, rawPower));
-                const powerLine = document.createElement('div');
-                powerLine.style.display = 'flex';
-                powerLine.style.alignItems = 'center';
-                powerLine.style.gap = '4px';
-                powerLine.style.width = '100%';
-                powerLine.style.minWidth = '0';
-                powerLine.style.marginTop = '2px';
-                powerLine.style.boxSizing = 'border-box';
-
-                const track = document.createElement('div');
-                track.style.flex = '1 1 auto';
-                track.style.height = '5px';
-                track.style.minWidth = '12px';
-                track.style.background = '#d1d5db';
-                track.style.borderRadius = '5px';
-                track.style.overflow = 'hidden';
-
-                const fill = document.createElement('div');
-                fill.style.width = power + '%';
-                fill.style.height = '100%';
-                fill.style.borderRadius = '5px';
-                fill.style.background = power >= 80 ? '#16a34a' :
-                    (power >= 65 ? '#2563eb' : (power >= 45 ? '#d97706' : '#dc2626'));
-                track.appendChild(fill);
-
-                const label = document.createElement('span');
-                label.textContent = power.toFixed(1);
-                label.style.flex = '0 0 28px';
-                label.style.textAlign = 'right';
-                label.style.fontSize = '9px';
-                label.style.lineHeight = '10px';
-                label.style.fontWeight = '900';
-                label.style.color = power >= 80 ? '#15803d' :
-                    (power >= 65 ? '#1d4ed8' : (power >= 45 ? '#b45309' : '#b91c1c'));
-
-                powerLine.appendChild(track);
-                powerLine.appendChild(label);
-                root.appendChild(powerLine);
-            }
             this.eGui = root;
         }
         refresh(params) { return false; }
