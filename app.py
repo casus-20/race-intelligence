@@ -575,12 +575,18 @@ st.markdown(
 def _request_real_analysis():
     st.session_state["analysis_mode"] = "Gerçek veri"
     st.session_state["real_analysis_requested"] = True
+    st.session_state["force_real_refresh"] = False
     st.session_state["real_analysis_done"] = False
 
 
 def _request_manual_analysis():
-    st.session_state["analysis_mode"] = "Manuel"
-    st.session_state["real_analysis_requested"] = False
+    # Manuel düğme artık seçili koşuyu gerçek TJK verisiyle baştan analiz eder.
+    # Program/koşu listesi korunur; yalnızca at geçmişi ve analiz sonuçlarının
+    # 180 dakikalık cache anahtarları atlanır.
+    st.session_state["analysis_mode"] = "Gerçek veri"
+    st.session_state["real_analysis_requested"] = True
+    st.session_state["force_real_refresh"] = True
+    st.session_state["analysis_refresh_nonce"] = int(st.session_state.get("analysis_refresh_nonce", 0)) + 1
     st.session_state["real_analysis_done"] = False
 
 
@@ -602,9 +608,9 @@ with btn2:
         st.session_state["real_analysis_done"] = False
 with btn3:
     st.button(
-        "🧠 MANUEL ANALİZ",
+        "🔄 MANUEL YENİDEN ANALİZ",
         key="manual_analysis_button_top",
-        help="Manuel mod yalnızca TJK programını gösterir; skor/REYTİNG için gerçek veri analizi gerekir.",
+        help="Seçili koşunun 180 dakikalık at verisi ve analiz cache'ini atlar; TJK'dan yeniden veri çekip skorları baştan hesaplar.",
         use_container_width=True,
         on_click=_request_manual_analysis,
         type="secondary",
@@ -1176,12 +1182,19 @@ def load_horse_enrichment(
     target_distance: Any = None,
     target_surface: str = "",
     target_class: str = "",
+    force_refresh: bool = False,
 ) -> Dict[str, Any]:
-    """TJK zenginleştirmesi: başarılı tam sonuçları 180 dakika yeniden kullan."""
+    """TJK zenginleştirmesi: başarılı tam sonuçları 180 dakika yeniden kullan.
+
+    force_refresh=True olduğunda seçili koşunun eski at verisi cache'i okunmaz
+    ve eski kayıt silinerek yeni TJK yanıtı beklenir.
+    """
     cache = st.session_state.setdefault("_tjk_enrichment_success", {})
     cache_key = (str(at_id), str(horse_name), str(target_date), str(target_city), str(target_distance), str(target_surface), str(target_class))
+    if force_refresh:
+        cache.pop(cache_key, None)
     cached = cache.get(cache_key)
-    if cached and (datetime.now().timestamp() - cached.get("_cached_at", 0)) < 10800:
+    if not force_refresh and cached and (datetime.now().timestamp() - cached.get("_cached_at", 0)) < 10800:
         return {k: v for k, v in cached.items() if k != "_cached_at"}
     try:
         data = get_horse_enrichment(
@@ -1191,6 +1204,7 @@ def load_horse_enrichment(
             target_distance=target_distance,
             target_surface=target_surface,
             target_class=target_class,
+            force_refresh=force_refresh,
         )
         # Hata veya boş geçmiş döndüyse sonraki rerun'da yeniden TJK'ya sor.
         # Başarılı yanıtlar Streamlit session_state içinde tutulur; başka koşuya
@@ -1202,6 +1216,33 @@ def load_horse_enrichment(
         return {"ok": False, "history": [], "workouts": [], "error": str(exc)}
 
 
+def _extract_real_tjk_at_id(horse: Dict[str, Any]) -> str:
+    """Program kaydındaki gerçek at kimliğini farklı TJK alan adlarından bulur.
+
+    Yarıştaki at numarası (NO/S/NUMARA) özellikle kullanılmaz; bu değer
+    TJK atId değildir ve geçmiş sorgusunda yanlış ata bağlanmaya yol açar.
+    """
+    if not isinstance(horse, dict):
+        return ""
+    wanted = {
+        "atid", "at_id", "tjk_at_id", "tjkatid", "atkod", "at_kod", "at_kodu", "at_kodu",
+        "kod", "kodu", "horseid", "horse_id", "horsekey", "horse_key", "id",
+    }
+    for key, value in horse.items():
+        normalized = re.sub(r"[^a-z0-9]", "", str(key).casefold())
+        if normalized in {re.sub(r"[^a-z0-9]", "", x.casefold()) for x in wanted}:
+            if value not in (None, "", 0, "0"):
+                return str(value).strip()
+    # Bazı TJK JSON cevaplarında kimlik horse/at/data alt nesnesine konuyor.
+    for parent_key in ("horse", "at", "data", "detail"):
+        nested = horse.get(parent_key)
+        if isinstance(nested, dict):
+            found = _extract_real_tjk_at_id(nested)
+            if found:
+                return found
+    return ""
+
+
 def enrich_race_horses(
     horses: List[Dict[str, Any]],
     target_date: Any = None,
@@ -1210,6 +1251,7 @@ def enrich_race_horses(
     target_surface: str = "",
     target_class: str = "",
     progress_callback=None,
+    force_refresh: bool = False,
 ) -> List[Dict[str, Any]]:
     """Seçili koşudaki atları paralel zenginleştirir; TJK sırası korunur.
 
@@ -1226,21 +1268,18 @@ def enrich_race_horses(
 
     def one(idx_item):
         idx, item = idx_item
-        at_id = (
-            item.get("atId") or item.get("at_id") or
-            item.get("horseId") or item.get("horse_id") or
-            item.get("horseKey") or item.get("horse_key") or
-            item.get("id") or item.get("Id") or ""
-        )
+        at_id = _extract_real_tjk_at_id(item)
         name = get_horse_name(item)
-        if not at_id:
-            item["_history"] = []
-            item["_workouts"] = []
-            item["_enrichment_error"] = "TJK program kaydında atId bulunamadı."
-            return idx, item, name
+        item["_at_id"] = str(at_id or "")
 
+        # atId eksik olsa bile at adına göre galop verisi alınabilir.
+        # Geçmiş sorgusu için uydurma ID/at numarası kullanılmaz.
         try:
-            data = load_horse_enrichment(str(at_id), name, target_date, target_city, target_distance, target_surface, target_class)
+            data = load_horse_enrichment(
+                str(at_id), name, target_date, target_city,
+                target_distance, target_surface, target_class,
+                force_refresh=force_refresh,
+            )
         except Exception as exc:
             data = {"ok": False, "history": [], "workouts": [], "error": str(exc)}
 
@@ -1254,8 +1293,10 @@ def enrich_race_horses(
         retry_note = ""
         if not history:
             retry_note = str((data or {}).get("error") or "TJK geçmiş kayıt döndürmedi.") if isinstance(data, dict) else "TJK geçmiş kayıt döndürmedi."
+            if not at_id:
+                retry_note = "TJK program kaydında gerçek atId bulunamadı; geçmiş sorgulanamadı. At adına göre galop sorgusu yine de denendi. " + retry_note
 
-        item["_at_id"] = str(at_id)
+        item["_at_id"] = str(at_id or "")
         item["_history"] = history
         item["_workouts"] = workouts
         item["_history_retry_checked"] = True
@@ -1391,24 +1432,12 @@ def enrich_race_horses(
 
     ordered = [None] * total
     done = 0
-    # Geçmiş + galop sayfaları ayrı TJK istekleridir. Paralel görevler aynı IP'yi
-    # kısa sürede istek yağmuruna tutup 429'a neden oluyordu. Atları tek tek işle.
-    # Bir kez 429 görülürse kalan atları sorgulama; cooldown'u uzatmak yerine
-    # kalanları sonraki çalıştırmaya bırak.
-    blocked = False
+    # TJK istekleri tek tek ve tjk_fetch içindeki ortak hız sınırlayıcıyla yapılır.
+    # 429 sonrasında sonraki atların verisini boşaltmayız; her at için gerçek
+    # hata/eksik durumunu ayrı kaydederiz. Kullanıcı yeniden analiz düğmesine
+    # bastığında TJK cooldown bittiyse eksikler tekrar sorgulanır.
     for pair in enumerate(enriched):
-        if blocked:
-            idx, original = pair
-            item = dict(original)
-            name = get_horse_name(item)
-            item["_history"] = []
-            item["_workouts"] = []
-            item["_enrichment_error"] = "TJK 429 sınırı nedeniyle bu at sonraki sorguya bırakıldı."
-            item["_history_retry_note"] = item["_enrichment_error"]
-        else:
-            idx, item, name = one(pair)
-            if "429" in str(item.get("_enrichment_error", "")):
-                blocked = True
+        idx, item, name = one(pair)
         ordered[idx] = item
         done += 1
         if progress_callback:
@@ -2899,8 +2928,8 @@ def _calculate_rating_for_race(
     return results
 
 @st.cache_data(ttl=10800, show_spinner=False)
-def calculate_rating_cached(horses: List[Dict[str, Any]], race: Dict[str, Any]):
-    """REYTİNG için 180 dk cache; anahtar yarış tarihi/koşu ve gerçek geçmişi içerir."""
+def calculate_rating_cached(horses: List[Dict[str, Any]], race: Dict[str, Any], cache_buster: int = 0):
+    """REYTİNG için 180 dk cache; manuel yenilemede cache_buster anahtarı değişir."""
     return _calculate_rating_for_race(horses, race)
 # ============================================================
 # TJK-ONLY ŞART UYUMU ENDEKSİ
@@ -4185,7 +4214,8 @@ st.markdown(
 # bellekte tutulur. Cache hit olduğunda TJK geçmişi/galop yeniden çekilmez
 # ve BİZİM SKOR motoru yeniden çalıştırılmaz.
 @st.cache_data(ttl=10800, show_spinner=False)
-def calculate_bizim_ranking_cached(horses: List[Dict[str, Any]], race: Dict[str, Any]):
+def calculate_bizim_ranking_cached(horses: List[Dict[str, Any]], race: Dict[str, Any], cache_buster: int = 0):
+    # cache_buster manuel yeniden analizde artırılır; mevcut 180 dk TTL korunur.
     return calculate_bizim_ranking(horses, race)
 
 
@@ -4244,6 +4274,7 @@ else:
                 target_surface=surface,
                 target_class=condition,
                 progress_callback=_real_progress,
+                force_refresh=bool(st.session_state.get("force_real_refresh", False)),
             )
 
             # Gerçek veri çekimi bittikten sonra aynı koşunun state'ini
@@ -4263,24 +4294,28 @@ else:
             if missing_atid:
                 st.warning(f"{missing_atid} atta TJK AtId bulunamadı; bu at için gerçek geçmiş sorgulanamaz.")
 
-            # Gerçek veri 0 geldiğinde nedenini kullanıcıya görünür yap.
-            if history_count == 0:
-                debug_rows = []
-                for _h in horses:
-                    if not isinstance(_h, dict):
-                        continue
+            # Eksik geçmiş/galop bulunan atları her analizde ayrı göster.
+            # Böylece birkaç atın verisi boş kaldığında sorun sessizce gizlenmez.
+            debug_rows = []
+            for _h in horses:
+                if not isinstance(_h, dict):
+                    continue
+                _hc = len(_h.get("_history", []) or [])
+                _wc = len(_h.get("_workouts", []) or [])
+                if _hc == 0 or _wc == 0:
                     debug_rows.append({
                         "At": get_horse_name(_h),
                         "AtId": _h.get("_at_id") or _h.get("atId") or "-",
-                        "Geçmiş": len(_h.get("_history", []) or []),
-                        "Galop": len(_h.get("_workouts", []) or []),
+                        "Geçmiş": _hc,
+                        "Galop": _wc,
                         "Geçmiş kaynağı": str(_h.get("_history_source") or "-"),
                         "Galop kaynağı": str(_h.get("_workout_source") or "-"),
                         "Hata": str(_h.get("_enrichment_error") or "-")[:240],
                     })
-                with st.expander("🔧 GERÇEK VERİ TEKNİK DURUMU", expanded=True):
+            if debug_rows:
+                with st.expander(f"🔧 EKSİK GERÇEK TJK VERİLERİ — {len(debug_rows)} at", expanded=True):
                     st.dataframe(debug_rows, use_container_width=True, hide_index=True)
-                    st.caption("Geçmiş 0 ise önce AtId, ardından doğrudan TJK geçmiş sayfası ve ayrıştırma sonucu kontrol edilir.")
+                    st.caption("Geçmiş ve galop ayrı kaynaklardan alınır. AtId bulunmayan atlarda geçmiş sorgulanamaz; at adına göre galop yine denenir. TJK 429 verirse cooldown bittikten sonra MANUEL YENİDEN ANALİZ düğmesine basın.")
         except Exception as exc:
             real_status.update(
                 label="❌ Gerçek TJK veri analizi başarısız",
@@ -4292,6 +4327,7 @@ else:
             horses = [dict(h) for h in horses]
         finally:
             st.session_state.real_analysis_requested = False
+            st.session_state["force_real_refresh"] = False
 
 
     # BİZİM SKOR için hedef koşu tarihi açıkça sabitlenir.
@@ -4301,7 +4337,8 @@ else:
     # BİZİM SKOR'a yalnızca gerçek analizde kullanılan güncel horse listesi
     # gönderilir. Böylece eski state/cache sonucu kullanılmaz.
     _ranking_input = horses if isinstance(horses, list) else []
-    ranking = calculate_bizim_ranking_cached(_ranking_input, selected_race)
+    _analysis_cache_buster = int(st.session_state.get("analysis_refresh_nonce", 0))
+    ranking = calculate_bizim_ranking_cached(_ranking_input, selected_race, _analysis_cache_buster)
 
     # Gerçek veri analizi sonrası motorun gerçekten yeni veriyi gördüğünü kontrol et.
     if st.session_state.get("real_analysis_done"):
@@ -4338,7 +4375,7 @@ else:
     # BİZİM SKOR ile REYTİNG birbirinden tamamen ayrıdır.
     # REYTİNG kendi 5 bileşenli motoruyla, yalnızca hedef tarihten önceki
     # gerçek geçmişi kullanarak hesaplanır.
-    rating_results = calculate_rating_cached(_ranking_input, selected_race)
+    rating_results = calculate_rating_cached(_ranking_input, selected_race, _analysis_cache_buster)
     rating_by_index = {item["horse_index"]: item for item in rating_results}
 
     # REYTİNG TEŞHİS TABLOSU: gerçek motor ara puanlarını ve eksik bileşenleri gösterir.
