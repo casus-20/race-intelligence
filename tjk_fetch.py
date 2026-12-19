@@ -449,10 +449,14 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     h["last6"] = _clean_form_value(form_value)
     h["form"] = _clean_form_value(_first_anycase(h, "FORMA", "FORM", default=h["last6"])) or h["last6"]
 
-    # AGF yüzdesi, indirilen TJK programındaki AGF alanındadır.
-    # AGF1 / AGFSIRANO ise sıralama numarasıdır; yüzde olarak kullanılmaz.
-    h["agf"] = _first_anycase(h, "AGF", "AGFORAN", "AGFORANI", "AGF_ORANI", "AGFYUZDE", "AGF_YUZDE", default="")
-    h["agfRank"] = _first_anycase(h, "AGFSIRANO", "AGF_SIRA", "AGF1", default="")
+    # TJK günlük program JSON'unda AGF1 gerçek yüzdeyi, AGF ise AGF sıra
+    # numarasını taşır. Örn. DAĞ YONCASI: AGF1=26.98, AGF=1.
+    # Yüzde ve sıra alanlarını kesinlikle birbirine karıştırma.
+    h["agf"] = _first_anycase(
+        h, "AGF1", "AGFORAN", "AGFORANI", "AGF_ORANI",
+        "AGFYUZDE", "AGF_YUZDE", "AGFORAN1", default=""
+    )
+    h["agfRank"] = _first_anycase(h, "AGF", "AGFSIRANO", "AGF_SIRA", default="")
     h["odds"] = _first_anycase(h, "GANYAN", "GNY", "ODDS", default="")
     h["st"] = _first_anycase(h, "START", "ST", "KULVAR", default="")
     h["kgs"] = _first_anycase(h, "KGS", default="")
@@ -778,15 +782,23 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     result["agf"] = (
-        result.get("agf")
-        or result.get("AGF")
+        result.get("AGF1")
+        or result.get("agf1")
         or result.get("AGFORAN")
         or result.get("AGFORANI")
+        or result.get("AGF_ORANI")
+        or result.get("AGFYUZDE")
+        or result.get("AGF_YUZDE")
         or result.get("agfOrani")
         or result.get("agf_orani")
         or result.get("agfYuzde")
         or result.get("agf_yuzde")
+        or result.get("agf")
         or ""
+    )
+    result["agfRank"] = (
+        result.get("AGF") or result.get("agfRank")
+        or result.get("AGFSIRANO") or result.get("AGF_SIRA") or ""
     )
 
     # AGF ile ganyan/odds birbirine karıştırılmaz.
