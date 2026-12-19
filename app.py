@@ -1157,41 +1157,21 @@ def get_horse_hp(
 
 def get_horse_agf(
     horse: Dict[str, Any],
-    agf_map: Dict[str, Any] | None = None,
-    race: Dict[str, Any] | None = None,
-    target_date: Any = None,
-    city: str = "",
 ) -> str:
-    """AGF yüzdesini TJK program kaydındaki AGF1 alanından okur. AGF sıra numarasıdır."""
-    # normalize_program() tarafından oluşturulan küçük harfli "agf" alanı
-    # gerçek yüzde değeridir. Ham "AGF" alanı TJK'da sıra numarasıdır ve
-    # case-insensitive arama bunu önce bulup %1, %2 gibi yanlış değer üretebilir.
-    raw_value = horse.get("agf") if isinstance(horse, dict) else None
-    if raw_value in (None, "", "-", "—"):
-        for key in (
-            "AGF1", "agf1", "AGFORAN", "AGFORANI", "AGF_ORANI",
-            "AGFYUZDE", "AGF_YUZDE", "agfOrani", "agf_orani",
-            "agfYuzde", "agf_yuzde",
-        ):
-            candidate = horse.get(key) if isinstance(horse, dict) else None
-            if candidate not in (None, "", "-", "—"):
-                raw_value = candidate
-                break
-    if raw_value is None or isinstance(raw_value, (dict, list, tuple, bool)):
+    """Çalışan TJK fetch yönteminin normalize ettiği AGF değerini göster."""
+    if not isinstance(horse, dict):
         return "-"
-    text_value = str(raw_value).strip().replace(",", ".")
-    # TJK programında yüzde bazen '26.98(1)' biçiminde gelir;
-    # parantez içindeki AGF sırası değil, ilk sayı yüzde değeridir.
-    match = re.search(r"(?<![\w])(?:%\s*)?([0-9]+(?:\.[0-9]+)?)(?![\w])", text_value)
-    if not match:
+    raw_value = horse.get("agf")
+    if raw_value in (None, "", "-", "—", "–"):
+        raw_value = horse.get("AGF")
+    if raw_value in (None, "", "-", "—", "–") or isinstance(raw_value, (dict, list, tuple, bool)):
         return "-"
-    try:
-        numeric = float(match.group(1))
-    except (TypeError, ValueError):
+    value = display_value(raw_value, "").strip()
+    if not value or value.lower() in ("none", "null"):
         return "-"
-    if not math.isfinite(numeric) or not 0 <= numeric <= 100:
-        return "-"
-    return "%" + f"{numeric:.2f}".rstrip("0").rstrip(".")
+    # Kaynakta yüzde işareti varsa aynen koru; yoksa yalnızca gösterim için ekle.
+    return value if "%" in value else f"%{value}"
+
 
 
 def get_horse_start(
