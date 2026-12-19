@@ -1985,7 +1985,52 @@ def _safe_video_url(row: Dict[str, Any]) -> str:
     return ""
 
 
-def _history_tables(history: List[Dict[str, Any]]) -> None:
+_HISTORY_AGF_PROGRAM_CACHE: Dict[tuple, Dict[str, Any]] = {}
+
+
+def _history_agf_value(history_row: Dict[str, Any], horse_name: str = "") -> str:
+    """Geçmiş yarışın tarih/şehir/koşu programından AGF1/AGF değerini bulur.
+
+    AtKosuBilgileri geçmiş tablosunda AGF sütunu bulunmadığı için, aynı tarihli
+    TJK program JSON'u yeniden okunur. Yalnızca AGF alanı zenginleştirilir;
+    geçmiş sonuç, derece, kilo ve diğer satır alanları değiştirilmez.
+    """
+    existing = _first_value(history_row, ["agf", "AGF1", "agf1", "AGFORAN", "agf_orani"], "")
+    if existing not in (None, "", "-", "—"):
+        return get_horse_agf({"agf": existing})
+
+    race_date = _rating_parse_date(_first_value(history_row, ["date", "tarih", "Tarih"], ""))
+    city = str(_first_value(history_row, ["city", "şehir", "sehir", "Hipodrom"], "") or "").strip()
+    race_no = str(_first_value(history_row, ["raceNo", "race_no", "kosuNo", "K. No", "No"], "") or "").strip()
+    if not race_date or not city or not race_no or not horse_name:
+        return "-"
+
+    cache_key = (race_date.isoformat(), city)
+    try:
+        program = _HISTORY_AGF_PROGRAM_CACHE.get(cache_key)
+        if program is None:
+            program = load_program(race_date, city)
+            _HISTORY_AGF_PROGRAM_CACHE[cache_key] = program if isinstance(program, dict) else {}
+        races = program.get("races", []) if isinstance(program, dict) else []
+        target_race = next((r for r in races if str(r.get("race_number", r.get("no", ""))).strip() == race_no), None)
+        if not target_race:
+            return "-"
+
+        def _horse_key(value: Any) -> str:
+            value = str(value or "").strip().upper()
+            value = value.replace("İ", "I").replace("ı", "I")
+            return re.sub(r"[^A-Z0-9]", "", value)
+
+        wanted_name = _horse_key(horse_name)
+        matched = next((h for h in target_race.get("horses", [])
+                        if _horse_key(h.get("name") or h.get("horse") or h.get("at_ismi")) == wanted_name), None)
+        return get_horse_agf(matched) if matched else "-"
+    except Exception:
+        # AGF bulunamaması geçmiş yarış tablosunun geri kalanını etkilemez.
+        return "-"
+
+
+def _history_tables(history: List[Dict[str, Any]], horse_name: str = "") -> None:
     """TJK gerçek koşu geçmişi: sıralanabilir başlıklar + gerçek video bağlantısı."""
     if not history:
         st.warning("Bu at için TJK gerçek koşu geçmişi gelmedi.")
@@ -2015,7 +2060,7 @@ def _history_tables(history: List[Dict[str, Any]]) -> None:
             "St": display_value(_first_value(row, ["post", "st", "start", "St"])),
             "HP": display_value(_first_value(row, ["hp", "HP"])),
             "Sahip / Antr.": owner_trainer,
-            "AGF": display_value(_first_value(row, ["agf", "AGF"])),
+            "AGF": _history_agf_value(row, horse_name),
             "Gny": display_value(_first_value(row, ["odds", "gny", "Gny"])),
             "İkramiye": prize,
             "Video": _safe_video_url(row),
@@ -6380,7 +6425,7 @@ else:
                 )
 
             with tab_all:
-                _history_tables(history)
+                _history_tables(history, get_horse_name(selected_horse))
 
             with tab_first:
                 firsts = []
@@ -6390,7 +6435,7 @@ else:
                     place = str(_first_value(h, ["place", "sira", "S"])).strip()
                     if re.match(r"^1(?:\.0)?$", place):
                         firsts.append(h)
-                _history_tables(firsts) if firsts else st.info("TJK geçmişinde 1.'lik kaydı bulunamadı.")
+                _history_tables(firsts, get_horse_name(selected_horse)) if firsts else st.info("TJK geçmişinde 1.'lik kaydı bulunamadı.")
 
             with tab_stats:
                 total = len([h for h in history if isinstance(h, dict)])
