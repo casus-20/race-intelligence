@@ -1163,14 +1163,20 @@ def get_horse_agf(
     city: str = "",
 ) -> str:
     """AGF yüzdesini TJK program kaydındaki AGF1 alanından okur. AGF sıra numarasıdır."""
-    raw_value = _horse_value_anycase(
-        horse,
-        (
-            "agf", "AGF1", "agf1", "AGFORAN", "AGFORANI", "AGF_ORANI",
+    # normalize_program() tarafından oluşturulan küçük harfli "agf" alanı
+    # gerçek yüzde değeridir. Ham "AGF" alanı TJK'da sıra numarasıdır ve
+    # case-insensitive arama bunu önce bulup %1, %2 gibi yanlış değer üretebilir.
+    raw_value = horse.get("agf") if isinstance(horse, dict) else None
+    if raw_value in (None, "", "-", "—"):
+        for key in (
+            "AGF1", "agf1", "AGFORAN", "AGFORANI", "AGF_ORANI",
             "AGFYUZDE", "AGF_YUZDE", "agfOrani", "agf_orani",
             "agfYuzde", "agf_yuzde",
-        ),
-    )
+        ):
+            candidate = horse.get(key) if isinstance(horse, dict) else None
+            if candidate not in (None, "", "-", "—"):
+                raw_value = candidate
+                break
     if raw_value is None or isinstance(raw_value, (dict, list, tuple, bool)):
         return "-"
     text_value = str(raw_value).strip().replace(",", ".")
