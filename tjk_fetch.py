@@ -449,26 +449,9 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     h["last6"] = _clean_form_value(form_value)
     h["form"] = _clean_form_value(_first_anycase(h, "FORMA", "FORM", default=h["last6"])) or h["last6"]
 
-    # AGF1 / AGFORAN yüzde alanıdır; AGF / AGFSIRANO sıra numarasıdır.
-    # _first_anycase eski sürümde sözlük ekleme sırasını esas aldığı için,
-    # ham JSON'da AGF alanı AGF1'den önce gelirse yanlışlıkla sıra seçiliyordu.
-    # Burada alan önceliğini açıkça koru: önce yüzde anahtarlarını tek tek ara.
-    def _preferred_agf_value(source, preferred_keys):
-        if not isinstance(source, dict):
-            return ""
-        for preferred in preferred_keys:
-            preferred_norm = _key_norm(preferred)
-            for source_key, source_value in source.items():
-                if _key_norm(source_key) == preferred_norm and source_value not in (None, "", "-", "—", "–"):
-                    return source_value
-        return ""
-
-    h["agf"] = _preferred_agf_value(
-        h, ("AGF1", "AGFORAN", "AGFORANI", "AGF_ORANI", "AGFYUZDE", "AGF_YUZDE", "AGFORAN1")
-    )
-    h["agfRank"] = _preferred_agf_value(
-        h, ("AGFSIRANO", "AGF_SIRA", "AGF")
-    )
+    # AGF: kullanıcının çalışan fetch yapısındaki yöntem aynen uygulanır.
+    # Önce AGF1, bulunamazsa AGF alanı TJK program JSON kaydından okunur.
+    h["agf"] = _first_anycase(h, "AGF1", "AGF", default="")
     h["odds"] = _first_anycase(h, "GANYAN", "GNY", "ODDS", default="")
     h["st"] = _first_anycase(h, "START", "ST", "KULVAR", default="")
     h["kgs"] = _first_anycase(h, "KGS", default="")
@@ -793,22 +776,8 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
         or ""
     )
 
-    # _map_tjk_json_horse tarafından belirlenen kanonik yüzde değerini koru.
-    # Ham AGF alanı sıra numarasıdır; asla yüzde alanı olarak fallback yapma.
-    if not result.get("agf"):
-        for agf_key in (
-            "AGF1", "agf1", "AGFORAN", "AGFORANI", "AGF_ORANI",
-            "AGFYUZDE", "AGF_YUZDE", "agfOrani", "agf_orani",
-            "agfYuzde", "agf_yuzde",
-        ):
-            value = result.get(agf_key)
-            if value not in (None, "", "-", "—"):
-                result["agf"] = value
-                break
-    result["agfRank"] = (
-        result.get("AGF") or result.get("agfRank")
-        or result.get("AGFSIRANO") or result.get("AGF_SIRA") or ""
-    )
+    # Çalışan fetch ile aynı AGF normalizasyonu.
+    result["agf"] = result.get("agf") or result.get("AGF") or ""
 
     # AGF ile ganyan/odds birbirine karıştırılmaz.
     result["odds"] = (
