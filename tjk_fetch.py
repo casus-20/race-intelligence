@@ -449,7 +449,10 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     h["last6"] = _clean_form_value(form_value)
     h["form"] = _clean_form_value(_first_anycase(h, "FORMA", "FORM", default=h["last6"])) or h["last6"]
 
-    h["agf"] = _first_anycase(h, "AGF", "AGFORANI", "AGF_ORANI", "AGFYUZDE", "AGF_YUZDE", "AGF1", default="")
+    # AGF yüzdesi, indirilen TJK programındaki AGF alanındadır.
+    # AGF1 / AGFSIRANO ise sıralama numarasıdır; yüzde olarak kullanılmaz.
+    h["agf"] = _first_anycase(h, "AGF", "AGFORAN", "AGFORANI", "AGF_ORANI", "AGFYUZDE", "AGF_YUZDE", default="")
+    h["agfRank"] = _first_anycase(h, "AGFSIRANO", "AGF_SIRA", "AGF1", default="")
     h["odds"] = _first_anycase(h, "GANYAN", "GNY", "ODDS", default="")
     h["st"] = _first_anycase(h, "START", "ST", "KULVAR", default="")
     h["kgs"] = _first_anycase(h, "KGS", default="")
@@ -545,6 +548,137 @@ def fetch_tjk(date_value: Any, city: str, timeout: int = 45) -> Dict[str, Any]:
         _PROGRAM_CACHE[cache_key] = (_time.time(), result)
     return result
 
+
+
+_AGF_CACHE: Dict[Any, Any] = {}
+_AGF_CACHE_TTL = 120
+
+def _get_tjk_auth_key() -> str:
+    """TJK resmi veri servisinin X-Auth anahtarını ortam/Streamlit secrets'tan al."""
+    key = str(os.getenv("TJK_AUTH_KEY", "") or "").strip()
+    if key:
+        return key
+    try:
+        import streamlit as _st
+        key = str(_st.secrets.get("TJK_AUTH_KEY", "") or "").strip()
+    except Exception:
+        key = ""
+    return key
+
+
+def fetch_tjk_agf(date_value: Any, city: str, race_no: Any, timeout: int = 15) -> Dict[str, Any]:
+    """TJK'nin ayrı AGF servisinden gerçek yüzde değerlerini at no/ismiyle getirir.
+
+    Program JSON'undaki AGF1 alanı sıra numarası olabildiğinden yüzde kabul edilmez.
+    Bu servis X-Auth anahtarı ister; anahtar yoksa boş sözlük döndürür.
+    """
+    iso = normalize_date(date_value)
+    city = _canonical_city_name(city)
+    try:
+        race_no_int = int(str(race_no).strip())
+    except (TypeError, ValueError):
+        return {}
+    cache_key = (iso, city, race_no_int)
+    with _CACHE_LOCK:
+        cached = _AGF_CACHE.get(cache_key)
+        if cached and _time.time() - cached[0] < _AGF_CACHE_TTL:
+            return dict(cached[1])
+
+    auth_key = _get_tjk_auth_key()
+    if not auth_key:
+        return {}
+
+    # Hipodrom anahtarı, programı getiren aynı tarihli TJK günlük listesinden alınır.
+    with _CACHE_LOCK:
+        venue_entry = _DISCOVERY_CACHE.get((iso, city))
+    if not venue_entry:
+        _discover_tjk_venues(iso, timeout=min(timeout, 10))
+        with _CACHE_LOCK:
+            venue_entry = _DISCOVERY_CACHE.get((iso, city))
+    venue_key = venue_entry[1] if venue_entry else ""
+    if not venue_key:
+        return {}
+
+    url = "https://vhs.tjk.org/vss/data/agf"
+    response = requests.get(
+        url,
+        params={"date": iso, "hipodromkey": venue_key, "no": race_no_int},
+        headers={
+            "X-Auth": auth_key,
+            "Accept": "application/json",
+            "User-Agent": _HTTP_SESSION.headers.get("User-Agent", "Mozilla/5.0"),
+        },
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or not payload.get("success"):
+        return {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    races = data.get("yarislar", []) if isinstance(data, dict) else []
+    result: Dict[str, Any] = {}
+
+    for race in races if isinstance(races, list) else []:
+        if not isinstance(race, dict):
+            continue
+        bets = race.get("bahisler", [])
+        if not isinstance(bets, list):
+            continue
+        # Resmi AGF tablosunu tercih et; servis farklı bir isimle dönüyorsa ilk
+        # bahis bloğunu kullan. Yüzde alanı AGFORAN, sıra alanı AGFSIRANO'dur.
+        ordered_bets = sorted(
+            bets,
+            key=lambda b: 0 if isinstance(b, dict) and bool(b.get("RESMI")) else 1,
+        )
+        for bet in ordered_bets:
+            if not isinstance(bet, dict):
+                continue
+            runs = bet.get("kosular", [])
+            for run in runs if isinstance(runs, list) else []:
+                if not isinstance(run, dict):
+                    continue
+                try:
+                    run_no = int(str(run.get("NO", "")).strip())
+                except (TypeError, ValueError):
+                    continue
+                if run_no != race_no_int:
+                    continue
+                for horse in run.get("atlar", []) if isinstance(run.get("atlar", []), list) else []:
+                    if not isinstance(horse, dict):
+                        continue
+                    raw_rate = horse.get("AGFORAN")
+                    if raw_rate in (None, "", "-", "—"):
+                        continue
+                    rate_text = str(raw_rate).strip().replace(",", ".")
+                    match = re.search(r"\d+(?:\.\d+)?", rate_text)
+                    if not match:
+                        continue
+                    try:
+                        rate = float(match.group(0))
+                    except ValueError:
+                        continue
+                    if not (0 <= rate <= 100):
+                        continue
+                    item = {
+                        "rate": rate,
+                        "rank": horse.get("AGFSIRANO"),
+                        "name": str(horse.get("AD", "") or "").strip(),
+                        "no": str(horse.get("NO", "") or "").strip(),
+                    }
+                    if item["no"]:
+                        result[f"no:{item['no']}"] = item
+                    if item["name"]:
+                        result[f"name:{normalize_text(item['name']).casefold()}"] = item
+                if result:
+                    break
+            if result:
+                break
+        if result:
+            break
+
+    with _CACHE_LOCK:
+        _AGF_CACHE[cache_key] = (_time.time(), result)
+    return result
 
 def fetch_worker(date_value: Any, city: str, timeout: int = 45) -> Dict[str, Any]:
     """Eski app.py çağrılarıyla uyumluluk; bağlantı doğrudan TJK'ya yapılır."""
@@ -644,13 +778,14 @@ def normalize_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     result["agf"] = (
-        result.get("AGF")
+        result.get("agf")
+        or result.get("AGF")
+        or result.get("AGFORAN")
+        or result.get("AGFORANI")
         or result.get("agfOrani")
         or result.get("agf_orani")
         or result.get("agfYuzde")
         or result.get("agf_yuzde")
-        or result.get("agf")
-        or result.get("AGF1")
         or ""
     )
 
