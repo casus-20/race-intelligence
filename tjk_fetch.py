@@ -270,6 +270,31 @@ def _first_anycase(d: Dict[str, Any], *keys, default=""):
             return value
     return default
 
+
+def _find_agf_value(horse: Dict[str, Any]) -> Any:
+    """AGF alanını at kaydının iç içe alt nesnelerinde de ara.
+    Öncelik çalışan fetch'teki gibi AGF1, ardından AGF.
+    """
+    if not isinstance(horse, dict):
+        return ""
+
+    preferred = ("AGF1", "AGFORAN", "AGFORANI", "AGF_ORANI",
+                 "AGFYUZDE", "AGF_YUZDE", "AGFORAN1", "AGF")
+    # Önce doğrudan at kaydında ara.
+    value = _first_anycase(horse, *preferred, default="")
+    if value not in (None, "", "-", "—", "–"):
+        return value
+
+    # Bazı koşu/at JSON kayıtlarında AGF, nested data/at/horse alanında bulunur.
+    stack = [v for v in horse.values() if isinstance(v, dict)]
+    while stack:
+        node = stack.pop()
+        value = _first_anycase(node, *preferred, default="")
+        if value not in (None, "", "-", "—", "–"):
+            return value
+        stack.extend(v for v in node.values() if isinstance(v, dict))
+    return ""
+
 def _join_origin_fields(horse: Dict[str, Any]) -> str:
     """TJK baba-anne/anne babası alanlarını tek, kayıpsız orijin metnine çevirir."""
     full = _first_anycase(
@@ -451,7 +476,7 @@ def _map_tjk_json_horse(horse: Dict[str, Any]) -> Dict[str, Any]:
 
     # AGF: kullanıcının çalışan fetch yapısındaki yöntem aynen uygulanır.
     # Önce AGF1, bulunamazsa AGF alanı TJK program JSON kaydından okunur.
-    h["agf"] = _first_anycase(h, "AGF1", "AGF", default="")
+    h["agf"] = _find_agf_value(h)
     h["odds"] = _first_anycase(h, "GANYAN", "GNY", "ODDS", default="")
     h["st"] = _first_anycase(h, "START", "ST", "KULVAR", default="")
     h["kgs"] = _first_anycase(h, "KGS", default="")
@@ -678,41 +703,6 @@ def get_program(date_value: Any, city: str) -> Dict[str, Any]:
     data = fetch_tjk(iso_date, city)
     races = data.get("races", [])
 
-    # AGF ayrı TJK servisi üzerinden gelir; yalnızca normalize edilmiş at kaydına
-    # değil, programdaki gerçek at nesnesine eklenir. Böylece app.py'nin mevcut
-    # AGF sütunu aynı veri akışından değeri okuyabilir. Diğer alanlara dokunulmaz.
-    agf_service_races = 0
-    agf_service_horses = 0
-    agf_service_error = ""
-    if _get_tjk_auth_key():
-        for race in races:
-            if not isinstance(race, dict):
-                continue
-            race_no = race.get("no") or race.get("NO") or race.get("race_number")
-            if not race_no:
-                continue
-            try:
-                agf_map = fetch_tjk_agf(iso_date, city, race_no)
-                if not agf_map:
-                    continue
-                agf_service_races += 1
-                for horse in race.get("horses", []) if isinstance(race.get("horses"), list) else []:
-                    if not isinstance(horse, dict):
-                        continue
-                    horse_no = normalize_text(_first_anycase(horse, "no", "NO", "S", "NUMARA", default=""))
-                    horse_name = normalize_text(_first_anycase(horse, "name", "AD", "ATADI", "AT_ADI", default=""))
-                    item = agf_map.get(f"no:{horse_no}") if horse_no else None
-                    if item is None and horse_name:
-                        item = agf_map.get(f"name:{horse_name.casefold()}")
-                    if item and item.get("rate") is not None:
-                        # AGF yüzde alanı kanonik küçük harfli alana yazılır.
-                        horse["agf"] = item["rate"]
-                        horse["AGFORAN"] = item["rate"]
-                        horse["agfRank"] = item.get("rank", "")
-                        agf_service_horses += 1
-            except Exception as exc:
-                agf_service_error = str(exc)[:240]
-
     total_horses = sum(len(r.get("horses", [])) for r in races if isinstance(r, dict))
     result = {
         "ok": True, "source": data.get("source", "TJK Günlük Yarış Programı"),
@@ -726,10 +716,6 @@ def get_program(date_value: Any, city: str) -> Dict[str, Any]:
             "date": iso_date, "city": city, "city_id": CITY_IDS.get(city),
             "race_count": len(races), "total_horse_count": total_horses,
             "source_url": data.get("sourceUrl", ""),
-            "agf_service_races": agf_service_races,
-            "agf_service_horses": agf_service_horses,
-            "agf_service_auth_configured": bool(_get_tjk_auth_key()),
-            "agf_service_error": agf_service_error,
         },
     }
     return normalize_program(result)
