@@ -1157,45 +1157,35 @@ def get_horse_hp(
 
 def get_horse_agf(
     horse: Dict[str, Any],
+    agf_map: Dict[str, Any] | None = None,
+    race: Dict[str, Any] | None = None,
+    target_date: Any = None,
+    city: str = "",
 ) -> str:
-    """TJK AGF yüzdesini seçer; AGF sıralaması ve Ganyan oranını karıştırmaz."""
-    # Önce doğrudan AGF alanını kullan. AGF1 yalnızca eski TJK JSON sürümlerinde
-    # yedek alandır; her zaman ilk tercih edilmesi bazı koşularda hatalı %100
-    # gösterimine yol açabiliyor.
+    """AGF yüzdesini indirilen TJK program kaydından okur. AGF1 sıra numarasıdır."""
     raw_value = _horse_value_anycase(
         horse,
-        ("agf", "agfOrani", "agf_orani", "agfRate", "agf_rate", "agfYuzde", "agf_yuzde", "AGF1"),
+        (
+            "agf", "AGF", "AGFORAN", "AGFORANI", "AGF_ORANI",
+            "AGFYUZDE", "AGF_YUZDE", "agfOrani", "agf_orani",
+            "agfYuzde", "agf_yuzde",
+        ),
     )
-    if raw_value is None:
-        # AGF adını taşıyan alternatif scalar alanları tara; GNY/odds alanlarına
-        # kesinlikle geri düşme.
-        for key, candidate in horse.items():
-            key_norm = str(key).casefold()
-            if "agf" in key_norm and candidate not in (None, "", "-", "—") and not isinstance(candidate, (dict, list, tuple, bool)):
-                raw_value = candidate
-                break
-
-    if raw_value is None or isinstance(raw_value, bool):
+    if raw_value is None or isinstance(raw_value, (dict, list, tuple, bool)):
         return "-"
-
-    # TJK bazı yayınlarda AGF'yi '13.28(3)' biçiminde verir. Parantez içi
-    # sıralamadır; tabloda yalnızca gerçek yüzde gösterilir.
     text_value = str(raw_value).strip().replace(",", ".")
-    match = re.search(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)", text_value)
+    # TJK programında yüzde bazen '26.98(1)' biçiminde gelir;
+    # parantez içindeki AGF sırası değil, ilk sayı yüzde değeridir.
+    match = re.search(r"(?<![\w])(?:%\s*)?([0-9]+(?:\.[0-9]+)?)(?![\w])", text_value)
     if not match:
         return "-"
     try:
-        numeric = float(match.group(0))
+        numeric = float(match.group(1))
     except (TypeError, ValueError):
         return "-"
-    if not math.isfinite(numeric) or numeric < 0 or numeric > 100:
+    if not math.isfinite(numeric) or not 0 <= numeric <= 100:
         return "-"
-
-    # 0-1 aralığındaki kesirli oranlar yüzdeye çevrilir. Tam 1 değeri 1%
-    # olarak korunur; aksi halde AGF1=1 olan at yanlışlıkla %100 görünür.
-    if 0 < numeric < 1:
-        numeric *= 100
-    return f"%{numeric:.2f}".rstrip("0").rstrip(".")
+    return "%" + f"{numeric:.2f}".rstrip("0").rstrip(".")
 
 
 def get_horse_start(
@@ -4563,6 +4553,8 @@ else:
     # ========================================================
     # TJK YENİ ANA TABLO — TIKLANABİLİR SATIR + SIRALAMA/FİLTRE
     # ========================================================
+    # AGF, aynı program indirmesiyle gelen at kaydından okunur.
+
     target_year = selected_date.year
     table_rows = []
 
@@ -6465,10 +6457,6 @@ else:
             )
             st.caption("Bu tablo yalnızca BİZİM SKOR motoruna aittir; REYTİNG puanlarını açıklamaz.")
 
-
-    agf_values = [get_horse_agf(h) for h in horses if isinstance(h, dict)]
-    if agf_values and all(v == "-" for v in agf_values):
-        st.caption("AGF: TJK program kaynağında bu koşu için henüz değer yok; '-' gösteriliyor. Değer uydurulmaz.")
 
 
 # ============================================================
