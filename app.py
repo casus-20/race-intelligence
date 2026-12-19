@@ -1162,11 +1162,11 @@ def get_horse_agf(
     target_date: Any = None,
     city: str = "",
 ) -> str:
-    """AGF yüzdesini indirilen TJK program kaydından okur. AGF1 sıra numarasıdır."""
+    """AGF yüzdesini TJK program kaydındaki AGF1 alanından okur. AGF sıra numarasıdır."""
     raw_value = _horse_value_anycase(
         horse,
         (
-            "agf", "AGF", "AGFORAN", "AGFORANI", "AGF_ORANI",
+            "agf", "AGF1", "agf1", "AGFORAN", "AGFORANI", "AGF_ORANI",
             "AGFYUZDE", "AGF_YUZDE", "agfOrani", "agf_orani",
             "agfYuzde", "agf_yuzde",
         ),
