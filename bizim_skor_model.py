@@ -566,56 +566,62 @@ def score_start_kulvar(prior, target, today_gate):
 
 
 
-def _horse_age_years(horse):
-    """At yaşını TJK kayıtlarındaki yaygın biçimlerden yaklaşık yıl olarak alır."""
-    raw = _first(horse, ["age", "yas", "Yaş", "ageText", "age_text"], "")
-    m = re.search(r"(\d+)", str(raw or ""))
-    return int(m.group(1)) if m else None
-
-
 def _dynamic_weights(horse, race, prior_count):
-    """Koşu şartına göre BİZİM SKOR ağırlıklarını değiştirir.
+    """BİZİM SKOR ağırlıkları yalnızca BUGÜNKÜ KOŞU ŞARTINA göre seçilir.
 
-    2-3 yaşlılarda güncel form ve mesafe uyumu; handikaplarda form ile
-    pist/mesafe; KV/G/Açık koşularda sınıf ve pist performansı öne çıkar.
-    Az geçmişi olan atlarda eksik/oynak pist bileşenlerinin etkisi azaltılır.
-    Ağırlıklar daima %100 eder.
+    Yaş bilgisi kesinlikle kullanılmaz. Maiden, Şartlı, Handikap, KV ve
+    Grup/Açık koşular birbirinden ayrılır. Ağırlıklar 100 toplamlıdır.
+    Az geçmişli atlarda pist/mesafe örneklemi zayıfsa sınırlı aktarım forma yapılır.
     """
     meta = race.get("meta") if isinstance(race.get("meta"), dict) else {}
-    condition = str(race.get("condition") or race.get("raceName") or meta.get("detail") or "")
+    condition = (race.get("condition") or race.get("raceName") or
+                 race.get("race_name") or meta.get("raw") or meta.get("detail") or "")
     group = normalize_race_group(condition)
-    age = _horse_age_years(horse)
-    young = age is not None and age <= 3
-    high_class = group.startswith(("G", "A")) or group.startswith("KV")
-    handicap = group.startswith("H")
 
-    if young:
-        weights = {"kosu_sarti_uyumu": 15.0, "pist_mesafe": 25.0,
-                   "pist_performansi": 15.0, "guncel_form": 38.0,
-                   "start_kulvar": 7.0}
-    elif high_class:
-        weights = {"kosu_sarti_uyumu": 27.0, "pist_mesafe": 20.0,
-                   "pist_performansi": 23.0, "guncel_form": 25.0,
-                   "start_kulvar": 5.0}
-    elif handicap:
-        weights = {"kosu_sarti_uyumu": 20.0, "pist_mesafe": 25.0,
-                   "pist_performansi": 20.0, "guncel_form": 28.0,
-                   "start_kulvar": 7.0}
+    # Her koşu şartı için açık ve ayrı ağırlık profili.
+    # Bileşenler: şart uyumu / pist-mesafe / pist performansı / form / kulvar.
+    profiles = {
+        "MAIDEN": (25, 20, 15, 35, 5),
+        "S3":     (20, 25, 15, 35, 5),
+        "S4":     (22, 25, 18, 30, 5),
+        "S5":     (25, 22, 20, 28, 5),
+        "H15":    (20, 25, 20, 30, 5),
+        "H16":    (22, 25, 20, 28, 5),
+        "H17":    (24, 22, 22, 27, 5),
+        "KV7":    (25, 20, 23, 27, 5),
+        "KV8":    (27, 18, 25, 25, 5),
+        "KV9":    (28, 17, 27, 23, 5),
+        "G1":     (30, 15, 28, 20, 5),
+        "G2":     (28, 17, 27, 21, 5),
+        "G3":     (26, 19, 25, 23, 5),
+        "A1":     (28, 17, 27, 23, 5),
+        "A2":     (26, 19, 25, 25, 5),
+        "A3":     (24, 20, 24, 27, 5),
+    }
+    if group in profiles:
+        vals = profiles[group]
+    elif group.startswith("H"):
+        vals = (22, 24, 21, 28, 5)
+    elif group.startswith("KV"):
+        vals = (26, 19, 24, 26, 5)
+    elif group.startswith("S"):
+        vals = (22, 24, 18, 31, 5)
+    elif group.startswith(("G", "A")):
+        vals = (27, 18, 26, 24, 5)
     else:
-        weights = {"kosu_sarti_uyumu": 20.0, "pist_mesafe": 25.0,
-                   "pist_performansi": 20.0, "guncel_form": 30.0,
-                   "start_kulvar": 5.0}
+        vals = (22, 24, 20, 29, 5)
 
-    # Az geçmişi olan atlarda pist/mesafe örneklemi zayıftır; form ağırlığına
-    # aktarılır. Atın kendisine ait geçmiş sayısı kullanılır.
+    keys = ("kosu_sarti_uyumu", "pist_mesafe", "pist_performansi", "guncel_form", "start_kulvar")
+    weights = dict(zip(keys, vals))
+
+    # Az geçmiş: yalnızca atın geçmiş sayısına göre pist/mesafe ağırlığının
+    # en fazla 6 puanı forma aktarılır. Koşu şartı profili korunur.
     if prior_count < 3:
-        transfer = min(8.0, (3 - prior_count) * 2.5)
-        take = min(transfer, weights["pist_mesafe"])
-        weights["pist_mesafe"] -= take
-        weights["guncel_form"] += take
+        transfer = min(6.0, (3 - prior_count) * 2.0, weights["pist_mesafe"])
+        weights["pist_mesafe"] -= transfer
+        weights["guncel_form"] += transfer
     total = sum(weights.values()) or 100.0
     return {k: v / total for k, v in weights.items()}
-
 
 def _condition_relative_score(prior, today_condition, target_date=None):
     """Bugünkü sınıfa göre geçmiş sınıf başarısını ölçer.
