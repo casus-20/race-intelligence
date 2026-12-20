@@ -4577,25 +4577,28 @@ else:
         rating_score = rating_result.get("score", "—")
 
         # GÜÇ PUANI GİRDİLERİ
-        # Altı gerçek TJK koşusu üzerinde yapılan karşılaştırmada BİZİM SKOR,
-        # REYTİNG ve sınıf farkına göre daha tutarlı sıralama verdi.
-        # Bu nedenle yarış içi standartlaştırılmış bileşim: BİZİM SKOR %90,
-        # REYTİNG %5, bugünkü koşuya göre GÜNCEL SINIF farkı %5.
-        # Gerçek bitiriş sonucu (_race_finish) tahmin puanına KATILMAZ;
-        # yalnızca gerçekleşmiş sonuçları gösterir ve geriye dönük testte kullanılır.
+        # Güç artık ham puan ölçeklerini doğrudan toplamaz. Her bağımsız
+        # göstergenin yarış içindeki yüzdelik sırası birleştirilir:
+        # BİZİM SKOR %65, REYTİNG %27, HP %6, AGF %2.
+        # Böylece 500'lük skorun ölçek üstünlüğü, tek bir uç değer veya
+        # sınıf farkının iki kez sayılması sıralamayı bozmaz.
         def _power_num(value):
             if value is None or isinstance(value, bool):
                 return None
+            text = str(value).strip().replace(",", ".")
+            match = re.search(r"-?\d+(?:\.\d+)?", text)
+            if not match:
+                return None
             try:
-                parsed = float(str(value).strip().replace("+", "").replace(",", "."))
+                parsed = float(match.group(0))
                 return parsed if math.isfinite(parsed) else None
             except Exception:
                 return None
 
         _power_bizim = _power_num(r.get("score"))
         _power_rating = _power_num(rating_score)
-        _power_class_diff = _power_num(current_class_result.get("difference"))
-
+        _power_hp = _power_num(get_horse_hp(horse))
+        _power_agf = _power_num(get_horse_agf(horse))
 
         table_rows.append({
             "_horse_index": horse_index,
@@ -4604,10 +4607,9 @@ else:
             "_power_rank": None,
             "_power_bizim": _power_bizim,
             "_power_rating": _power_rating,
-            "_power_class_diff": _power_class_diff,
+            "_power_hp": _power_hp,
+            "_power_agf": _power_agf,
             "_rank": int(r["rank"]) if str(r["rank"]).isdigit() else 999999,
-            # No = TJK'nın gerçek programdaki AT NUMARASI.
-            # Analiz sırası ile at numarasını birbirine karıştırma.
             "No": int(get_horse_number(horse, horse_index + 1)),
             "At İsmi": "\n".join(
                 [x for x in (
@@ -4648,47 +4650,59 @@ else:
             "Antrenör": trainer or "-",
         })
 
-    # GÜÇ PUANI — altı gerçek koşudan elde edilen karşılaştırmaya göre.
-    # Her bileşen seçili koşunun atları içinde z-puanına çevrilir; böylece
-    # 500'lük BİZİM SKOR, 100'lük REYTİNG ve +/- sınıf farkı aynı ölçekte
-    # karşılaştırılır. Eksik bileşen uydurulmaz; kalan ağırlıklar normalize edilir.
+    # GÜÇ — ölçekten bağımsız yüzdelik sıra birleştirmesi.
+    # Yüksek değer daha iyi kabul edilir. Eksik gösterge için puan uydurulmaz;
+    # mevcut göstergelerin ağırlıkları kendi aralarında normalize edilir.
     _power_specs = (
-        ("_power_bizim", 0.90),
-        ("_power_rating", 0.05),
-        ("_power_class_diff", 0.05),
+        ("_power_bizim", 0.65),
+        ("_power_rating", 0.27),
+        ("_power_hp", 0.06),
+        ("_power_agf", 0.02),
     )
-    _power_stats = {}
-    for _field, _weight in _power_specs:
-        _vals = [
-            float(_row[_field])
-            for _row in table_rows
-            if _row.get(_field) is not None and math.isfinite(float(_row[_field]))
-        ]
-        if _vals:
-            _mean = sum(_vals) / len(_vals)
-            _variance = sum((_v - _mean) ** 2 for _v in _vals) / len(_vals)
-            _std = math.sqrt(_variance)
-            _power_stats[_field] = (_mean, _std)
 
-    for _row in table_rows:
+    def _power_percentiles(rows, field):
+        valid = [
+            (idx, float(row[field]))
+            for idx, row in enumerate(rows)
+            if row.get(field) is not None and math.isfinite(float(row[field]))
+        ]
+        if not valid:
+            return {}
+        ordered = sorted(valid, key=lambda item: item[1], reverse=True)
+        n = len(ordered)
+        out = {}
+        pos = 0
+        while pos < n:
+            end = pos + 1
+            while end < n and abs(ordered[end][1] - ordered[pos][1]) < 1e-9:
+                end += 1
+            # Eşit puanlara aynı ortalama sıra verilir.
+            average_rank = ((pos + 1) + end) / 2.0
+            percentile = 100.0 if n == 1 else 100.0 * (n - average_rank) / (n - 1)
+            for j in range(pos, end):
+                out[ordered[j][0]] = percentile
+            pos = end
+        return out
+
+    _power_percentile_maps = {
+        field: _power_percentiles(table_rows, field)
+        for field, _weight in _power_specs
+    }
+
+    for _idx, _row in enumerate(table_rows):
         _weighted_total = 0.0
         _available_weight = 0.0
         for _field, _weight in _power_specs:
-            _value = _row.get(_field)
-            _stats = _power_stats.get(_field)
-            if _value is None or _stats is None:
+            _percentile = _power_percentile_maps.get(_field, {}).get(_idx)
+            if _percentile is None:
                 continue
-            _mean, _std = _stats
-            _z = (float(_value) - _mean) / _std if _std > 1e-9 else 0.0
-            # Uç değerlerin tek başına barı bozmasını engelle.
-            _z = max(-3.0, min(3.0, _z))
-            _weighted_total += _z * _weight
+            _weighted_total += _percentile * _weight
             _available_weight += _weight
-
-        _row["_power_score"] = (
-            _weighted_total / _available_weight
-            if _available_weight > 0 else None
-        )
+        if _available_weight > 0:
+            _percentile_total = _weighted_total / _available_weight
+            _row["_power_score"] = round(45.0 + 55.0 * _percentile_total / 100.0, 1)
+        else:
+            _row["_power_score"] = None
 
     _ranked_power_rows = sorted(
         (row for row in table_rows if row.get("_power_score") is not None),
@@ -4696,22 +4710,6 @@ else:
     )
     for _power_rank, _row in enumerate(_ranked_power_rows, 1):
         _row["_power_rank"] = _power_rank
-
-    _valid_power_scores = [float(row["_power_score"]) for row in _ranked_power_rows]
-    _min_race_power = min(_valid_power_scores) if _valid_power_scores else None
-    _max_race_power = max(_valid_power_scores) if _valid_power_scores else None
-    if _min_race_power is not None and _max_race_power is not None:
-        _spread = _max_race_power - _min_race_power
-        for _row in table_rows:
-            _raw_power = _row.get("_power_score")
-            if _raw_power is None:
-                _row["_power_score"] = None
-            elif _spread > 1e-9:
-                _row["_power_score"] = round(
-                    45.0 + 55.0 * (float(_raw_power) - _min_race_power) / _spread, 1
-                )
-            else:
-                _row["_power_score"] = 70.0
 
     # KRİTİK: Ana tablo sırası TJK bülteninden gelen horses listesidir.
     # At numarasına, skora veya analiz rank'ına göre yeniden sıralama YOK.
