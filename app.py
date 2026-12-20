@@ -2255,6 +2255,50 @@ _RATING_WEIGHTS = {
     "Sınıf Uyumu": 0.25,
 }
 
+
+def _rating_condition_weights(race: Dict[str, Any]) -> Dict[str, float]:
+    """REYTİNG ağırlıklarını yalnızca bugünkü koşu şartına göre belirler.
+
+    Yaş kontrolü yoktur. Maiden, Şartlı, Handikap, KV ve G/A sınıfları ayrıdır.
+    Sıra: Ortak Rakip+Kilo, Kilo Uyumu, Güncel Form, Pist/Mesafe, Sınıf Uyumu.
+    """
+    raw = get_race_condition(race) or _rating_row_value(race, [
+        "condition", "raceName", "race_name", "raceType", "race_type"
+    ]) or ""
+    group = _BIZIM_MODULE.normalize_race_group(raw)
+    profiles = {
+        "MAIDEN": (0.18, 0.12, 0.30, 0.20, 0.20),
+        "S3": (0.20, 0.12, 0.28, 0.22, 0.18),
+        "S4": (0.22, 0.13, 0.25, 0.22, 0.18),
+        "S5": (0.23, 0.14, 0.22, 0.21, 0.20),
+        "H15": (0.23, 0.17, 0.23, 0.20, 0.17),
+        "H16": (0.24, 0.17, 0.21, 0.19, 0.19),
+        "H17": (0.25, 0.16, 0.19, 0.18, 0.22),
+        "KV7": (0.23, 0.14, 0.18, 0.20, 0.25),
+        "KV8": (0.22, 0.13, 0.17, 0.20, 0.28),
+        "KV9": (0.20, 0.12, 0.16, 0.20, 0.32),
+        "G1": (0.18, 0.10, 0.15, 0.20, 0.37),
+        "G2": (0.20, 0.11, 0.17, 0.20, 0.32),
+        "G3": (0.22, 0.12, 0.18, 0.20, 0.28),
+        "A1": (0.20, 0.11, 0.17, 0.20, 0.32),
+        "A2": (0.21, 0.12, 0.18, 0.21, 0.28),
+        "A3": (0.22, 0.13, 0.19, 0.21, 0.25),
+    }
+    if group in profiles:
+        vals = profiles[group]
+    elif group.startswith("H"):
+        vals = (0.24, 0.16, 0.22, 0.19, 0.19)
+    elif group.startswith("KV"):
+        vals = (0.22, 0.13, 0.17, 0.20, 0.28)
+    elif group.startswith("S"):
+        vals = (0.21, 0.13, 0.26, 0.22, 0.18)
+    elif group.startswith(("G", "A")):
+        vals = (0.21, 0.12, 0.17, 0.20, 0.30)
+    else:
+        vals = (0.22, 0.14, 0.22, 0.20, 0.22)
+    keys = tuple(_RATING_WEIGHTS)
+    return dict(zip(keys, vals))
+
 _RATING_FORM_WEIGHTS = (0.30, 0.22, 0.17, 0.13, 0.10, 0.08)
 _RATING_FORM_POINTS = {
     1: 100.0, 2: 90.0, 3: 80.0, 4: 70.0, 5: 60.0,
@@ -2947,6 +2991,15 @@ def _calculate_rating_for_race(
         if not eligible_history:
             continue
 
+        class_fit = _rating_class_score(horse, race, target_date)
+        # GÜNCEL SINIF farkı da REYTİNG'in sınıf bileşenine girer.
+        # Fark -100..+100 bandından 0..100'e çevrilir; pozitif fark avantajdır.
+        current_class_result = calculate_guncel_sinif(horse, target_date, race)
+        class_diff = current_class_result.get("difference")
+        if isinstance(class_diff, (int, float)) and math.isfinite(float(class_diff)):
+            current_class_fit = max(0.0, min(100.0, 50.0 + float(class_diff) * 0.5))
+            class_fit = 0.60 * class_fit + 0.40 * current_class_fit
+
         components = {
             "Ortak Rakip + Kilo": _rating_common_opponent_score(horse, horses, target_date),
             "Kilo Uyumu": _rating_weight_score(horse, horses, target_date),
@@ -2954,7 +3007,7 @@ def _calculate_rating_for_race(
             "Pist / Mesafe": _rating_distance_component(
                 horse, target_distance, target_surface, target_date
             ),
-            "Sınıf Uyumu": _rating_class_score(horse, race, target_date),
+            "Sınıf Uyumu": class_fit,
         }
 
         # Veri varlığını bileşen bazında doğrula. Kaynak veri yoksa 50 puan
@@ -2993,11 +3046,12 @@ def _calculate_rating_for_race(
         }
         if not available:
             continue
-        weight_total = sum(_RATING_WEIGHTS[key] for key in available)
+        dynamic_rating_weights = _rating_condition_weights(race)
+        weight_total = sum(dynamic_rating_weights[key] for key in available)
         if weight_total <= 0:
             continue
         score = sum(
-            float(available[key]) * (_RATING_WEIGHTS[key] / weight_total)
+            float(available[key]) * (dynamic_rating_weights[key] / weight_total)
             for key in available
         )
 
@@ -3007,6 +3061,7 @@ def _calculate_rating_for_race(
             "components": {k: (round(float(v), 2) if isinstance(v, (int, float)) and math.isfinite(float(v)) else None) for k,v in components.items()},
             "available_components": len(available),
             "available_weight_pct": round(weight_total * 100, 2),
+            "condition_weights_pct": {k: round(v * 100, 1) for k, v in dynamic_rating_weights.items()},
         })
 
     results.sort(key=lambda x: (-x["score"], x["horse_index"]))
@@ -4599,6 +4654,7 @@ else:
         _power_rating = _power_num(rating_score)
         _power_hp = _power_num(get_horse_hp(horse))
         _power_agf = _power_num(get_horse_agf(horse))
+        _power_class_diff = _power_num(current_class_result.get("difference"))
 
         table_rows.append({
             "_horse_index": horse_index,
@@ -4609,6 +4665,7 @@ else:
             "_power_rating": _power_rating,
             "_power_hp": _power_hp,
             "_power_agf": _power_agf,
+            "_power_class_diff": _power_class_diff,
             "_rank": int(r["rank"]) if str(r["rank"]).isdigit() else 999999,
             "No": int(get_horse_number(horse, horse_index + 1)),
             "At İsmi": "\n".join(
@@ -4653,11 +4710,45 @@ else:
     # GÜÇ — ölçekten bağımsız yüzdelik sıra birleştirmesi.
     # Yüksek değer daha iyi kabul edilir. Eksik gösterge için puan uydurulmaz;
     # mevcut göstergelerin ağırlıkları kendi aralarında normalize edilir.
+    # GÜÇ ağırlıkları koşu şartına göre dinamik seçilir. REYTİNG ve
+    # GÜNCEL SINIF açık girdidir; HP/AGF yardımcı ve düşük ağırlıktadır.
+    _power_condition = _BIZIM_MODULE.normalize_race_group(get_race_condition(selected_race))
+    _power_profiles = {
+        "MAIDEN": (0.48, 0.32, 0.12, 0.04, 0.04),
+        "S3": (0.48, 0.32, 0.12, 0.04, 0.04),
+        "S4": (0.46, 0.34, 0.12, 0.04, 0.04),
+        "S5": (0.44, 0.35, 0.13, 0.04, 0.04),
+        "H15": (0.46, 0.32, 0.14, 0.04, 0.04),
+        "H16": (0.44, 0.34, 0.14, 0.04, 0.04),
+        "H17": (0.42, 0.35, 0.15, 0.04, 0.04),
+        "KV7": (0.42, 0.36, 0.14, 0.04, 0.04),
+        "KV8": (0.40, 0.37, 0.15, 0.04, 0.04),
+        "KV9": (0.38, 0.38, 0.16, 0.04, 0.04),
+        "G1": (0.35, 0.40, 0.17, 0.04, 0.04),
+        "G2": (0.38, 0.38, 0.16, 0.04, 0.04),
+        "G3": (0.40, 0.37, 0.15, 0.04, 0.04),
+        "A1": (0.38, 0.38, 0.16, 0.04, 0.04),
+        "A2": (0.40, 0.37, 0.15, 0.04, 0.04),
+        "A3": (0.42, 0.35, 0.15, 0.04, 0.04),
+    }
+    if _power_condition in _power_profiles:
+        _power_weights = _power_profiles[_power_condition]
+    elif _power_condition.startswith("H"):
+        _power_weights = (0.44, 0.34, 0.14, 0.04, 0.04)
+    elif _power_condition.startswith("KV"):
+        _power_weights = (0.40, 0.37, 0.15, 0.04, 0.04)
+    elif _power_condition.startswith("S"):
+        _power_weights = (0.46, 0.33, 0.13, 0.04, 0.04)
+    elif _power_condition.startswith(("G", "A")):
+        _power_weights = (0.38, 0.38, 0.16, 0.04, 0.04)
+    else:
+        _power_weights = (0.44, 0.34, 0.14, 0.04, 0.04)
     _power_specs = (
-        ("_power_bizim", 0.65),
-        ("_power_rating", 0.27),
-        ("_power_hp", 0.06),
-        ("_power_agf", 0.02),
+        ("_power_bizim", _power_weights[0]),
+        ("_power_rating", _power_weights[1]),
+        ("_power_class_diff", _power_weights[2]),
+        ("_power_hp", _power_weights[3]),
+        ("_power_agf", _power_weights[4]),
     )
 
     def _power_percentiles(rows, field):
