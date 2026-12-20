@@ -1,10 +1,10 @@
-"""BİZİM SKOR — 5 bileşenli, ağırlıklı ve 500 puanlık sabit kural motoru.
+"""BİZİM SKOR V2 — 5 bileşenli, ağırlıklı ve 500 puanlık kural motoru.
 
 Ham bileşenlerin her biri 0-100 aralığındadır. Toplam katkı ağırlıkları:
-- Koşu Şartı Uyumu: %25 (125 puan)
-- Pist / Mesafe: %20 (100 puan)
-- Pist Performansı: %25 (125 puan)
-- Güncel Form: %25 (125 puan)
+- Koşu Şartı Uyumu: %20 (100 puan)
+- Pist / Mesafe: %25 (125 puan)
+- Pist Performansı: %20 (100 puan)
+- Güncel Form: %30 (150 puan)
 - Start / Kulvar: %5 (25 puan)
 
 Öğrenme ve AUC yoktur; disk arşivi veya ekran görüntüsü mekanizması yoktur.
@@ -252,11 +252,14 @@ CLASS_BASE = {
     "MAIDEN": 10, "AÇIK": 90,
 }
 
+# Birincilik ve ikincilik ayrımını koruyan, geride kalan sıraları daha
+# belirgin ayıran bitiriş katsayıları. İlk 5'e girmenin değeri korunur;
+# 6. ve sonrası kademeli olarak daha düşük katkı verir.
 FINISH_FACTOR = {
-    1: 1.00, 2: 0.95, 3: 0.90, 4: 0.85, 5: 0.80,
-    6: 0.70, 7: 0.65, 8: 0.60, 9: 0.55, 10: 0.50,
-    11: 0.45, 12: 0.40, 13: 0.35, 14: 0.30, 15: 0.25,
-    16: 0.20, 17: 0.15, 18: 0.10,
+    1: 1.00, 2: 0.88, 3: 0.77, 4: 0.67, 5: 0.58,
+    6: 0.49, 7: 0.41, 8: 0.34, 9: 0.28, 10: 0.23,
+    11: 0.19, 12: 0.16, 13: 0.13, 14: 0.11, 15: 0.09,
+    16: 0.07, 17: 0.05, 18: 0.03,
 }
 
 
@@ -396,55 +399,102 @@ def _distance_coeff(diff):
     return None
 
 
+def _recency_weight(row, target_date=None, half_life_days=150.0):
+    """Yakın tarihli yarışlara daha fazla ağırlık verir; tarih yoksa nötr kalır."""
+    rd = _row_date(row)
+    td = _dt(target_date) if target_date is not None else None
+    if rd is None or td is None:
+        return 1.0
+    age = max(0, (td - rd).days)
+    return max(0.20, 2.0 ** (-age / max(1.0, half_life_days)))
+
+
+def _weighted_finish_rate(rows, target_date=None, distance_target=None,
+                          surface_target=None, max_distance=500.0,
+                          distance_decay=300.0, prior_strength=1.0):
+    """Bitiriş katsayısını tarih/mesafe uyumuyla ağırlıklandırıp küçük örneklemi dengeler."""
+    weighted_sum = 0.0
+    weight_sum = 0.0
+    for row in rows:
+        place = _place(row)
+        ff = finish_factor(place)
+        if ff is None:
+            continue
+        if surface_target and _surface(row) != surface_target:
+            continue
+
+        distance_weight = 1.0
+        if distance_target is not None:
+            rd = _dist(row)
+            if rd is None:
+                continue
+            diff = abs(rd - distance_target)
+            if diff > max_distance:
+                continue
+            distance_weight = 1.0 / (1.0 + diff / max(1.0, distance_decay))
+
+        weight = _recency_weight(row, target_date) * distance_weight
+        weighted_sum += ff * weight
+        weight_sum += weight
+
+    # 0.30 nötr öncül; az sayıda yarışın puanı aşırı oynatmasını önler.
+    prior = 0.35
+    if weight_sum <= 0:
+        return None
+    return (weighted_sum + prior * prior_strength) / (weight_sum + prior_strength)
+
+
 def score_pist_mesafe(prior, target):
+    """Aynı pistte yakın mesafe performansı; güncellik ve mesafe farkı ağırlıklıdır."""
     surf = _surface(target)
     td = _dist(target)
+    target_date = target.get("date")
     if not surf or td is None:
         return 0.0
-    vals = []
-    for r in prior:
-        if _surface(r) != surf:
-            continue
-        d = _dist(r)
-        p = _place(r)
-        if d is None or p is None:
-            continue
-        coeff = _distance_coeff(abs(d - td))
-        if coeff is None:
-            continue
-        ff = finish_factor(p)
-        if ff is not None:
-            vals.append(coeff * ff)
-    if not vals:
-        return 0.0
-    return max(0.0, min(100.0, 100.0 * sum(vals) / len(vals)))
+    rate = _weighted_finish_rate(
+        prior, target_date=target_date, distance_target=td,
+        surface_target=surf, max_distance=400.0,
+        distance_decay=220.0, prior_strength=1.5,
+    )
+    return max(0.0, min(100.0, 100.0 * rate)) if rate is not None else 0.0
 
 
 def score_pist_performansi(prior, target):
+    """Aynı pistteki performans; yakın mesafe ve yakın tarih daha etkili."""
     surf = _surface(target)
     td = _dist(target)
     if not surf:
         return 0.0
-    same = [r for r in prior if _surface(r) == surf and _place(r) is not None]
-    near = [r for r in same if td is not None and _dist(r) is not None and abs(_dist(r) - td) <= 200]
-    rows = near if len(near) >= 2 else same
-    if not rows:
-        return 0.0
-    return max(0.0, min(100.0, 100.0 * (_rate_score(rows) or 0.0)))
+    rate = _weighted_finish_rate(
+        prior, target_date=target.get("date"), distance_target=td,
+        surface_target=surf, max_distance=700.0,
+        distance_decay=450.0, prior_strength=2.0,
+    )
+    return max(0.0, min(100.0, 100.0 * rate)) if rate is not None else 0.0
 
 
-def score_guncel_form(prior):
+def score_guncel_form(prior, target_date=None):
+    """Son altı yarış; en yeni yarış en yüksek ağırlığı alır, küçük örneklem dengelenir."""
     rows = sorted(prior, key=lambda r: (_row_date(r) or date.min), reverse=True)[:6]
-    weights = [1.00, .95, .90, .85, .80, .75]
-    vals, used = [], []
-    for w, r in zip(weights, rows):
-        ff = finish_factor(_place(r))
-        if ff is not None:
-            vals.append(w * ff)
-            used.append(w)
-    if not vals:
+    weights = [1.00, 0.86, 0.74, 0.63, 0.53, 0.44]
+    weighted_sum = 0.0
+    weight_sum = 0.0
+    for recency_rank, (w, row) in enumerate(zip(weights, rows)):
+        ff = finish_factor(_place(row))
+        if ff is None:
+            continue
+        rw = _recency_weight(row, target_date)
+        weight = w * rw
+        weighted_sum += ff * weight
+        weight_sum += weight
+    if weight_sum <= 0:
         return 0.0
-    return max(0.0, min(100.0, 100.0 * sum(vals) / sum(used)))
+    prior = 0.30
+    prior_strength = 1.5
+    return max(
+        0.0, min(100.0,
+        100.0 * (weighted_sum + prior * prior_strength) / (weight_sum + prior_strength))
+    )
 
 
 def _start_finish_points(place):
@@ -515,6 +565,89 @@ def score_start_kulvar(prior, target, today_gate):
 
 
 
+
+def _horse_age_years(horse):
+    """At yaşını TJK kayıtlarındaki yaygın biçimlerden yaklaşık yıl olarak alır."""
+    raw = _first(horse, ["age", "yas", "Yaş", "ageText", "age_text"], "")
+    m = re.search(r"(\d+)", str(raw or ""))
+    return int(m.group(1)) if m else None
+
+
+def _dynamic_weights(horse, race, prior_count):
+    """Koşu şartına göre BİZİM SKOR ağırlıklarını değiştirir.
+
+    2-3 yaşlılarda güncel form ve mesafe uyumu; handikaplarda form ile
+    pist/mesafe; KV/G/Açık koşularda sınıf ve pist performansı öne çıkar.
+    Az geçmişi olan atlarda eksik/oynak pist bileşenlerinin etkisi azaltılır.
+    Ağırlıklar daima %100 eder.
+    """
+    meta = race.get("meta") if isinstance(race.get("meta"), dict) else {}
+    condition = str(race.get("condition") or race.get("raceName") or meta.get("detail") or "")
+    group = normalize_race_group(condition)
+    age = _horse_age_years(horse)
+    young = age is not None and age <= 3
+    high_class = group.startswith(("G", "A")) or group.startswith("KV")
+    handicap = group.startswith("H")
+
+    if young:
+        weights = {"kosu_sarti_uyumu": 15.0, "pist_mesafe": 25.0,
+                   "pist_performansi": 15.0, "guncel_form": 38.0,
+                   "start_kulvar": 7.0}
+    elif high_class:
+        weights = {"kosu_sarti_uyumu": 27.0, "pist_mesafe": 20.0,
+                   "pist_performansi": 23.0, "guncel_form": 25.0,
+                   "start_kulvar": 5.0}
+    elif handicap:
+        weights = {"kosu_sarti_uyumu": 20.0, "pist_mesafe": 25.0,
+                   "pist_performansi": 20.0, "guncel_form": 28.0,
+                   "start_kulvar": 7.0}
+    else:
+        weights = {"kosu_sarti_uyumu": 20.0, "pist_mesafe": 25.0,
+                   "pist_performansi": 20.0, "guncel_form": 30.0,
+                   "start_kulvar": 5.0}
+
+    # Az geçmişi olan atlarda pist/mesafe örneklemi zayıftır; form ağırlığına
+    # aktarılır. Atın kendisine ait geçmiş sayısı kullanılır.
+    if prior_count < 3:
+        transfer = min(8.0, (3 - prior_count) * 2.5)
+        take = min(transfer, weights["pist_mesafe"])
+        weights["pist_mesafe"] -= take
+        weights["guncel_form"] += take
+    total = sum(weights.values()) or 100.0
+    return {k: v / total for k, v in weights.items()}
+
+
+def _condition_relative_score(prior, today_condition, target_date=None):
+    """Bugünkü sınıfa göre geçmiş sınıf başarısını ölçer.
+
+    Bugünkü koşu sınıfını her ata aynı sabit puan olarak ekleyip ortalamayı
+    yapay biçimde yükseltmez. Eşit/üst sınıfta iyi bitiriş daha değerlidir.
+    Veri yoksa nötr 45 döndürülür; sıfırla cezalandırılmaz.
+    """
+    target_base = class_base_points(today_condition)
+    if target_base <= 0:
+        return 45.0
+    values, weights = [], []
+    for row in prior:
+        base = class_base_points(_class(row))
+        ff = finish_factor(_place(row))
+        if base <= 0 or ff is None:
+            continue
+        # Daha üst sınıfta alınan dereceyi ödüllendir; alt sınıf kazanımı
+        # bugünkü sınıfa doğrudan taşınmasın.
+        class_ratio = min(1.20, base / target_base)
+        value = 100.0 * ff * min(1.0, class_ratio) + 12.0 * max(0.0, class_ratio - 1.0)
+        rw = _recency_weight(row, target_date, half_life_days=210.0)
+        values.append(max(0.0, min(100.0, value)) * rw)
+        weights.append(rw)
+    if not weights:
+        return 45.0
+    observed = sum(values) / sum(weights)
+    # Küçük örneklemde nötr seviyeye kontrollü yaklaşım.
+    reliability = min(1.0, sum(weights) / 3.0)
+    return max(0.0, min(100.0, 45.0 * (1.0 - reliability) + observed * reliability))
+
+
 def _current_values(horse, race):
     meta = race.get("meta") if isinstance(race.get("meta"), dict) else {}
     target = {
@@ -538,13 +671,15 @@ def _current_values(horse, race):
     if today_gate is None:
         today_gate = _direct_gate(meta)
 
-    cond_score, groups = calculate_condition_score(prior, target["condition"])
+    _legacy_cond_score, groups = calculate_condition_score(prior, target["condition"])
+    cond_score = _condition_relative_score(prior, target["condition"], target_date)
     return {
+        "prior_count": len(prior),
         "kosu_sarti_uyumu": cond_score,
         "kosu_sarti_gruplari": groups,
         "pist_mesafe": score_pist_mesafe(prior, target),
         "pist_performansi": score_pist_performansi(prior, target),
-        "guncel_form": score_guncel_form(prior),
+        "guncel_form": score_guncel_form(prior, target_date),
         "start_kulvar": score_start_kulvar(prior, target, today_gate),
     }
 
@@ -553,19 +688,12 @@ def calculate_bizim_ranking(horses, race):
     """Atları 5 bileşen ve tanımlı ağırlıklarla toplam 500 puan üzerinden sıralar.
 
     Ham bileşenler 0-100 aralığındadır. Ağırlık çarpanları sırasıyla
-    1.25, 1.00, 1.25, 1.25 ve 0.25'tir.
+    1.00, 1.25, 1.00, 1.50 ve 0.25'tir.
     Girdi sözlükleri değiştirilmez.
     """
     if not isinstance(horses, list) or not horses or not isinstance(race, dict):
         return []
 
-    weights = {
-        "01_kosu_sarti_uyumu": 1.25,  # %25 / 125 puan
-        "02_pist_mesafe": 1.00,       # %20 / 100 puan
-        "03_pist_performansi": 1.25,  # %25 / 125 puan
-        "06_guncel_form": 1.25,       # %25 / 125 puan
-        "05_start_kulvar": 0.25,      # %5 / 25 puan
-    }
     results = []
     for idx, h in enumerate(horses):
         if not isinstance(h, dict):
@@ -578,9 +706,19 @@ def calculate_bizim_ranking(horses, race):
             "06_guncel_form": round(vals["guncel_form"], 2),
             "05_start_kulvar": round(vals["start_kulvar"], 2),
         }
+        dynamic_weights = _dynamic_weights(h, race, vals.get("prior_count", 0))
+        # 500 puanlık gösterim korunur; dinamik yüzde ağırlıkları 5 ile
+        # çarpılarak aynı toplam ölçeğe çevrilir.
+        component_keys = {
+            "01_kosu_sarti_uyumu": "kosu_sarti_uyumu",
+            "02_pist_mesafe": "pist_mesafe",
+            "03_pist_performansi": "pist_performansi",
+            "06_guncel_form": "guncel_form",
+            "05_start_kulvar": "start_kulvar",
+        }
         components = {
-            key: round(min(100.0, max(0.0, raw_components[key])) * factor, 2)
-            for key, factor in weights.items()
+            key: round(min(100.0, max(0.0, raw_components[key])) * dynamic_weights[source] * 5.0, 2)
+            for key, source in component_keys.items()
         }
         score = round(min(500.0, sum(components.values())), 2)
         results.append({
@@ -594,21 +732,15 @@ def calculate_bizim_ranking(horses, race):
                 k: round(v, 2) for k, v in vals["kosu_sarti_gruplari"].items()
             },
             "model": {
-                "method": "fixed_rule_weighted_500",
+                "method": "condition_adaptive_weighted_500_v3",
                 "learning": False,
                 "max_total": 500,
-                "weights_percent": {
-                    "kosu_sarti_uyumu": 25,
-                    "pist_mesafe": 20,
-                    "pist_performansi": 25,
-                    "guncel_form": 25,
-                    "start_kulvar": 5,
-                },
+                "weights_percent": {k: round(v * 100, 2) for k, v in dynamic_weights.items()},
                 "fixed_components": {
-                    "kosu_sarti_uyumu": 125,
-                    "pist_mesafe": 100,
-                    "pist_performansi": 125,
-                    "guncel_form": 125,
+                    "kosu_sarti_uyumu": 100,
+                    "pist_mesafe": 125,
+                    "pist_performansi": 100,
+                    "guncel_form": 150,
                     "start_kulvar": 25,
                 },
                 "minimum_prior_races": 0,
