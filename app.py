@@ -4698,7 +4698,27 @@ else:
                     "Eksik bileşenler": ", ".join(_hr.get("missing_components", [])) or "Yok",
                 })
             if _handicap_debug_rows:
-                st.dataframe(pd.DataFrame(_handicap_debug_rows), use_container_width=True, hide_index=True)
+                _handicap_debug_df = pd.DataFrame(_handicap_debug_rows)
+                _handicap_debug_config = {
+                    "At No": st.column_config.NumberColumn("No", width="small"),
+                    "At": st.column_config.TextColumn("At", width="medium"),
+                    "HANDİKAP REYTİNG": st.column_config.NumberColumn("HANDİKAP REYTİNG", format="%.2f", width="medium"),
+                    "Kilo Avantajı": st.column_config.NumberColumn("Kilo Avantajı", format="%.1f", width="small"),
+                    "HP ve HP Değişimi": st.column_config.NumberColumn("HP / HP Değişimi", format="%.1f", width="small"),
+                    "Kilo Ayarlı Performans": st.column_config.NumberColumn("Kilo Ayarlı Performans", format="%.1f", width="medium"),
+                    "Ortak Rakip": st.column_config.NumberColumn("Ortak Rakip", format="%.1f", width="small"),
+                    "Güncel Form": st.column_config.NumberColumn("Güncel Form", format="%.1f", width="small"),
+                    "Pist / Mesafe": st.column_config.NumberColumn("Pist / Mesafe", format="%.1f", width="small"),
+                    "Sınıf Uyumu": st.column_config.NumberColumn("Sınıf Uyumu", format="%.1f", width="small"),
+                    "Kullanılan bileşen": st.column_config.NumberColumn("Bileşen", width="small"),
+                    "Kullanılan ağırlık %": st.column_config.NumberColumn("Kullanılan %", format="%.1f", width="small"),
+                    "Eksik bileşenler": st.column_config.TextColumn("Eksik bileşenler", width="large"),
+                }
+                st.dataframe(
+                    _handicap_debug_df, use_container_width=True, hide_index=True,
+                    column_config=_handicap_debug_config,
+                    height=min(520, 52 + len(_handicap_debug_df) * 38),
+                )
             else:
                 st.info("Hedef tarihten önce puanlanabilir geçmiş yarış kaydı bulunamadı.")
 
@@ -6357,6 +6377,73 @@ else:
         cellRenderer=_score_circle_renderer,
         cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0',overflow:'hidden'};}")
     )
+
+    # HANDİKAP REYTİNG: standart REYTİNG'den ayrı, okunaklı geniş sütun.
+    # Önceki sürümde bu alan varsayılan AG Grid genişliği/stiliyle kaldığı için
+    # başlık ve puanlar sıkışıyor, açık zeminde yeterince belirgin görünmüyordu.
+    _handicap_rating_renderer = JsCode(r"""
+    class HandicapRatingRenderer {
+        init(params) {
+            const root = document.createElement('div');
+            root.style.width = '100%';
+            root.style.height = '100%';
+            root.style.minHeight = '34px';
+            root.style.display = 'flex';
+            root.style.alignItems = 'center';
+            root.style.justifyContent = 'center';
+            root.style.boxSizing = 'border-box';
+            root.style.padding = '3px 5px';
+            root.style.overflow = 'hidden';
+            const raw = params.value;
+            const value = (raw === null || raw === undefined || raw === '' || raw === '—') ? NaN : Number(raw);
+            if (!Number.isFinite(value)) {
+                const missing = document.createElement('span');
+                missing.textContent = '—';
+                missing.style.color = '#505b68';
+                missing.style.fontSize = '14px';
+                missing.style.fontWeight = '800';
+                root.appendChild(missing);
+                this.eGui = root;
+                return;
+            }
+            let bg = '#b4232f', fg = '#ffffff', border = '#8f1722';
+            if (value >= 80) { bg = '#176b3a'; border = '#10532c'; }
+            else if (value >= 65) { bg = '#2877b8'; border = '#155b94'; }
+            else if (value >= 50) { bg = '#e4b936'; fg = '#171717'; border = '#b68c16'; }
+            else { bg = '#c7473d'; border = '#982b25'; }
+            const badge = document.createElement('div');
+            badge.textContent = value.toFixed(2);
+            badge.title = 'Handikap Reyting: ' + value.toFixed(2) + ' / 100';
+            badge.style.width = '100%';
+            badge.style.minHeight = '29px';
+            badge.style.display = 'flex';
+            badge.style.alignItems = 'center';
+            badge.style.justifyContent = 'center';
+            badge.style.boxSizing = 'border-box';
+            badge.style.border = '1px solid ' + border;
+            badge.style.borderRadius = '4px';
+            badge.style.background = bg;
+            badge.style.color = fg;
+            badge.style.fontSize = '14px';
+            badge.style.fontWeight = '950';
+            badge.style.fontVariantNumeric = 'tabular-nums';
+            badge.style.letterSpacing = '.2px';
+            badge.style.whiteSpace = 'nowrap';
+            root.appendChild(badge);
+            this.eGui = root;
+        }
+        getGui() { return this.eGui; }
+        refresh() { return false; }
+    }
+    """)
+    if handicap_race_active:
+        gb.configure_column(
+            "HANDİKAP REYTİNG", header_name="HANDİKAP REYTİNG",
+            width=142, minWidth=142, maxWidth=142, resizable=False,
+            sortable=True, filter="agNumberColumnFilter",
+            cellRenderer=_handicap_rating_renderer,
+            cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 3px',overflow:'hidden'};}")
+        )
     # GÜNCEL SINIF sıralaması: negatiflerde 0'a en yakın negatiften başlayarak,
     # ardından daha düşük negatifler; sonra 0 ve pozitifler küçükten büyüğe.
     # Örnek: -1, -5, -7, -8, +1, +3, +20
@@ -6727,7 +6814,7 @@ st.caption(
     "REYTİNG yalnızca beş aktif bileşeni ve hedef yarış tarihinden önceki geçmiş yarışları kullanır; Normalize Derece, Galop/Hazırlık, Tempo ve Ham Hız puana katılmaz. Aynı günkü sonuç hesaba girmez."
 )
 if _is_handicap_race(selected_race):
-    st.caption("HANDİKAP REYTİNG: Kilo Avantajı %25 • HP ve HP Değişimi %15 • Kilo Ayarlı Performans %20 • Ortak Rakip %15 • Güncel Form %10 • Pist/Mesafe %10 • Sınıf Uyumu %5. Eksik veri puanlanmaz; kalan ağırlıklar normalize edilir.")
+    st.caption("HANDİKAP REYTİNG 0–100 puandır. Kilo Avantajı %25 • HP ve HP Değişimi %15 • Kilo Ayarlı Performans %20 • Ortak Rakip %15 • Güncel Form %10 • Pist/Mesafe %10 • Sınıf Uyumu %5. Eksik veri puanlanmaz; kalan ağırlıklar normalize edilir.")
 
 # ============================================================
 # SİSTEM DURUMU
