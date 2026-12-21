@@ -1080,46 +1080,14 @@ def _weight_parts(value: Any) -> tuple[str, str]:
     return base, rest
 
 
-def _horse_value_anycase(horse: Dict[str, Any], keys) -> Any:
-    """TJK alanlarını büyük/küçük harf farkından bağımsız bulur."""
-    wanted = {str(key).casefold().replace("İ", "i") for key in keys}
-    for key, value in horse.items():
-        normalized = str(key).casefold().replace("İ", "i")
-        if normalized in wanted and value not in (None, "", "-", "—"):
-            return value
-    return None
-
-
 def get_horse_weight(
     horse: Dict[str, Any],
 ) -> str:
-    raw_weight = _horse_value_anycase(
-        horse, ("siklet", "weight", "carriedWeight", "carried_weight", "kilo")
+    base, extra = _weight_parts(
+        horse.get("siklet")
+        or horse.get("Sıklet")
+        or horse.get("weight")
     )
-    base, extra = _weight_parts(raw_weight)
-
-    # TJK fazla kiloyu bazı program sürümlerinde sıkletten ayrı alanlarda verir.
-    # Alan adlarını case-insensitive kontrol et; sıklette zaten + varsa tekrarlama.
-    if not extra:
-        extra_value = _horse_value_anycase(
-            horse,
-            (
-                "fazlaKilo", "fazla_kilo", "fazla kilo", "fazlaKg", "fazla_kg",
-                "fazla kg", "fazlaSiklet", "fazla_siklet", "fazla siklet",
-                "extraWeight", "extra_weight", "extraKg", "extra_kg",
-                "additionalWeight", "additional_weight", "overWeight",
-                "over_weight", "overweight", "kiloFarki", "kilo_farki",
-            ),
-        )
-        if extra_value not in (None, "", "-", 0, 0.0, "0", "0.0"):
-            candidate_text = display_value(extra_value, "").strip()
-            match = re.search(r"[+] ?\s*(\d+(?:[.,]\d+)?)", candidate_text)
-            if not match:
-                match = re.search(r"(\d+(?:[.,]\d+)?)", candidate_text)
-            if match:
-                number = match.group(1).replace(",", ".")
-                extra = "+" + number
-
     return f"{base}\n{extra}" if extra else base
 
 
@@ -1134,15 +1102,13 @@ def get_horse_jockey(
     if not text:
         return "-"
 
-    # Jokey adını ve soyadını aynı hücrede iki satıra ayır.
-    # Apranti/AP bilgisi varsa soyad satırında korunur.
-    is_ap = bool(re.search(r"\s+(?:AP(?:\s+Apranti)?|Apranti)$", text, flags=re.I))
-    name = re.sub(r"\s+(?:AP(?:\s+Apranti)?|Apranti)$", "", text, flags=re.I).strip() if is_ap else text
-    parts = name.rsplit(None, 1)
-    if len(parts) == 2:
-        surname_line = parts[1] + (" (Ap)" if is_ap else "")
-        return f"{parts[0]}\n{surname_line}"
-    return name + (" (Ap)" if is_ap else "")
+    # TJK'da AP bazı sayfalarda yalnız "AP", bazılarında "AP Apranti"
+    # olarak gelir. İkisini de görselde ikinci satıra taşırız.
+    m = re.match(r"^(.*?)(?:\s+)(AP(?:\s+Apranti)?|Apranti)$", text, flags=re.I)
+    if m:
+        label = "Ap"
+        return f"{m.group(1).strip()}\n{label}"
+    return text
 
 
 def get_horse_hp(
@@ -1158,20 +1124,20 @@ def get_horse_hp(
 def get_horse_agf(
     horse: Dict[str, Any],
 ) -> str:
-    """Çalışan TJK fetch yönteminin normalize ettiği AGF değerini göster."""
-    if not isinstance(horse, dict):
-        return "-"
+    """AGF değerini tabloda yüzde işaretiyle göster; ham oranı değiştirme."""
     raw_value = horse.get("agf")
-    if raw_value in (None, "", "-", "—", "–"):
+    if raw_value in (None, ""):
         raw_value = horse.get("AGF")
-    if raw_value in (None, "", "-", "—", "–") or isinstance(raw_value, (dict, list, tuple, bool)):
-        return "-"
-    value = display_value(raw_value, "").strip()
-    if not value or value.lower() in ("none", "null"):
-        return "-"
-    # Kaynakta yüzde işareti varsa aynen koru; yoksa yalnızca gösterim için ekle.
-    return value if "%" in value else f"%{value}"
 
+    value = display_value(raw_value)
+    if value in ("", "-", "—", "None", "null"):
+        return "-"
+
+    # Kaynak yüzde işaretini zaten veriyorsa tekrarlama.
+    value = str(value).strip()
+    if value.startswith("%"):
+        return value
+    return f"%{value}"
 
 
 def get_horse_start(
@@ -2255,50 +2221,6 @@ _RATING_WEIGHTS = {
     "Sınıf Uyumu": 0.25,
 }
 
-
-def _rating_condition_weights(race: Dict[str, Any]) -> Dict[str, float]:
-    """REYTİNG ağırlıklarını yalnızca bugünkü koşu şartına göre belirler.
-
-    Yaş kontrolü yoktur. Maiden, Şartlı, Handikap, KV ve G/A sınıfları ayrıdır.
-    Sıra: Ortak Rakip+Kilo, Kilo Uyumu, Güncel Form, Pist/Mesafe, Sınıf Uyumu.
-    """
-    raw = get_race_condition(race) or _rating_row_value(race, [
-        "condition", "raceName", "race_name", "raceType", "race_type"
-    ]) or ""
-    group = _BIZIM_MODULE.normalize_race_group(raw)
-    profiles = {
-        "MAIDEN": (0.18, 0.12, 0.30, 0.20, 0.20),
-        "S3": (0.20, 0.12, 0.28, 0.22, 0.18),
-        "S4": (0.22, 0.13, 0.25, 0.22, 0.18),
-        "S5": (0.23, 0.14, 0.22, 0.21, 0.20),
-        "H15": (0.23, 0.17, 0.23, 0.20, 0.17),
-        "H16": (0.24, 0.17, 0.21, 0.19, 0.19),
-        "H17": (0.25, 0.16, 0.19, 0.18, 0.22),
-        "KV7": (0.23, 0.14, 0.18, 0.20, 0.25),
-        "KV8": (0.22, 0.13, 0.17, 0.20, 0.28),
-        "KV9": (0.20, 0.12, 0.16, 0.20, 0.32),
-        "G1": (0.18, 0.10, 0.15, 0.20, 0.37),
-        "G2": (0.20, 0.11, 0.17, 0.20, 0.32),
-        "G3": (0.22, 0.12, 0.18, 0.20, 0.28),
-        "A1": (0.20, 0.11, 0.17, 0.20, 0.32),
-        "A2": (0.21, 0.12, 0.18, 0.21, 0.28),
-        "A3": (0.22, 0.13, 0.19, 0.21, 0.25),
-    }
-    if group in profiles:
-        vals = profiles[group]
-    elif group.startswith("H"):
-        vals = (0.24, 0.16, 0.22, 0.19, 0.19)
-    elif group.startswith("KV"):
-        vals = (0.22, 0.13, 0.17, 0.20, 0.28)
-    elif group.startswith("S"):
-        vals = (0.21, 0.13, 0.26, 0.22, 0.18)
-    elif group.startswith(("G", "A")):
-        vals = (0.21, 0.12, 0.17, 0.20, 0.30)
-    else:
-        vals = (0.22, 0.14, 0.22, 0.20, 0.22)
-    keys = tuple(_RATING_WEIGHTS)
-    return dict(zip(keys, vals))
-
 _RATING_FORM_WEIGHTS = (0.30, 0.22, 0.17, 0.13, 0.10, 0.08)
 _RATING_FORM_POINTS = {
     1: 100.0, 2: 90.0, 3: 80.0, 4: 70.0, 5: 60.0,
@@ -2973,254 +2895,6 @@ def _rating_class_score(
     similarity = max(0.0, 100.0 - abs(hist - target))
     return max(0.0, min(100.0, 0.55*similarity + 0.45*hist))
 
-# ============================================================
-# HANDİKAP REYTİNG MOTORU — MEVCUT MOTORLARDAN BAĞIMSIZ
-# ============================================================
-# Yalnız Handikap koşularında çalışır. BİZİM SKOR, standart REYTİNG
-# ve GÜÇ hesaplarına müdahale etmez.
-_HANDICAP_COMPONENT_WEIGHTS = {
-    "Güncel Form": 0.30,
-    "Pist / Mesafe Performansı": 0.30,
-    "Ortak Rakip": 0.20,
-    "Kilo Ayarlı Performans": 0.15,
-    "Sınıf Uyumu": 0.05,
-}
-
-
-def _is_handicap_race(race: Dict[str, Any]) -> bool:
-    """Yalnız gerçek Handikap koşularını seç; H harfini başka kodlarla karıştırma."""
-    condition = str(get_race_condition(race) or "")
-    normalized = (condition.lower().replace("ı", "i").replace("ş", "s")
-                  .replace("ğ", "g").replace("ü", "u").replace("ö", "o").replace("ç", "c"))
-    return bool(re.search(r"\bhandikap\s*\d+\b", normalized) or
-                re.search(r"\bh\s*\d{1,2}\b", normalized))
-
-
-def _handicap_hp_value(value: Any) -> float | None:
-    return _rating_weight_value(value)
-
-
-def _handicap_hp_change(horse: Dict[str, Any], target_date: Any) -> float | None:
-    current_hp = _handicap_hp_value(get_horse_hp(horse))
-    history = _rating_history_before_target(horse, target_date)
-    if current_hp is None or not history:
-        return None
-    previous_hp = None
-    for row in history:
-        previous_hp = _handicap_hp_value(_rating_row_value(row, [
-            "hp", "HP", "handicap", "handicapRating", "handicap_rating", "rating"
-        ]))
-        if previous_hp is not None:
-            break
-    return None if previous_hp is None else current_hp - previous_hp
-
-
-def _handicap_field_percentile(value: float, values: List[float], higher_is_better: bool = True) -> float | None:
-    clean = [float(x) for x in values if x is not None and math.isfinite(float(x))]
-    if value is None or not clean:
-        return None
-    if len(clean) == 1:
-        return 50.0
-    better = sum(1 for x in clean if (x < value if not higher_is_better else x > value))
-    equal = sum(1 for x in clean if abs(x - value) < 1e-9)
-    return 100.0 * (better + 0.5 * equal) / len(clean)
-
-
-def _handicap_weight_advantage(horse: Dict[str, Any], horses: List[Dict[str, Any]]) -> float | None:
-    own = _rating_target_weight(horse)
-    weights = [_rating_target_weight(h) for h in horses if isinstance(h, dict)]
-    weights = [x for x in weights if x is not None]
-    if own is None or not weights:
-        return None
-    return _handicap_field_percentile(own, weights, higher_is_better=False)
-
-
-def _handicap_weight_adjusted_performance(horse: Dict[str, Any], race: Dict[str, Any]) -> float | None:
-    target_date = race.get("date")
-    today_weight = _rating_target_weight(horse)
-    if today_weight is None:
-        return None
-    values = []
-    for row in _rating_history_before_target(horse, target_date):
-        place = _rating_place_number(_rating_row_value(row, [
-            "place", "sira", "Sıra", "S", "finishPosition", "finish_position", "rank", "position"
-        ]))
-        past_weight = _rating_row_weight(row)
-        if place is None or past_weight is None:
-            continue
-        # Geçmişte taşınan kilo bugünkünden yüksekse bugünkü kilo lehine farktır.
-        # 4 puan/kg, 0-100 aralığında sınırlanan başlangıç katsayısıdır.
-        score = _rating_finish_points(place) + (past_weight - today_weight) * 4.0
-        score = max(0.0, min(100.0, score))
-        values.append((score, _rating_recency_factor(row, target_date)))
-    if not values:
-        return None
-    return sum(v * w for v, w in values) / sum(w for _, w in values)
-
-
-def _handicap_recent_form(horse: Dict[str, Any], target_date: Any) -> float | None:
-    """Son altı gerçek TJK bitirişini, en yeni yarışa en yüksek ağırlığı vererek puanlar."""
-    history = _rating_history_before_target(horse, target_date)
-    history = sorted(
-        history,
-        key=lambda row: _rating_row_date(row) or date.min,
-        reverse=True,
-    )
-    weights = (0.30, 0.22, 0.17, 0.13, 0.10, 0.08)
-    values = []
-    for row in history:
-        place = _rating_place_number(_rating_row_value(row, [
-            "place", "sira", "Sıra", "S", "finishPosition",
-            "finish_position", "rank", "position"
-        ]))
-        if place is None:
-            continue
-        values.append(_rating_finish_points(place))
-        if len(values) == 6:
-            break
-    if not values:
-        return None
-    used = weights[:len(values)]
-    return sum(v * w for v, w in zip(values, used)) / sum(used)
-
-
-def _handicap_comparable_performance(
-    horse: Dict[str, Any],
-    race: Dict[str, Any],
-) -> float | None:
-    """Aynı pistte ve yakın mesafede koşulmuş gerçek TJK sonuçlarını puanlar."""
-    target_date = race.get("date")
-    target_distance = _number(race.get("distance"))
-    target_surface = _rating_surface(display_value(race.get("surface"), ""))
-    history = _rating_history_before_target(horse, target_date)
-    if not history:
-        return None
-
-    scored = []
-    for row in history:
-        place = _rating_place_number(_rating_row_value(row, [
-            "place", "sira", "Sıra", "S", "finishPosition",
-            "finish_position", "rank", "position"
-        ]))
-        distance = _rating_distance(row)
-        surface = _rating_surface(_rating_row_value(row, [
-            "surface", "pist", "Pist", "Surface", "trackSurface",
-            "track_surface", "surfaceType", "surface_type", "trackType"
-        ]))
-        if place is None or distance is None or not target_surface or surface != target_surface:
-            continue
-
-        # Aynı mesafe en yüksek, ±100 m güçlü; 200 m üzeri kademeli düşük etki.
-        delta = abs(distance - target_distance) if target_distance is not None else 9999
-        if delta > 300:
-            continue
-        distance_factor = (
-            1.00 if delta <= 50 else
-            0.92 if delta <= 100 else
-            0.78 if delta <= 200 else 0.60
-        )
-        recency = _rating_recency_factor(row, target_date)
-        # Gerçek bitiriş performansı; derece metni pist/zemin farkları nedeniyle
-        # doğrudan karşılaştırılmaz, sonuç sırası ve benzer koşul birlikte kullanılır.
-        finish_score = _rating_finish_points(place)
-        scored.append((finish_score, distance_factor * recency))
-
-    if not scored:
-        return None
-    return max(0.0, min(100.0,
-        sum(v * w for v, w in scored) / sum(w for _, w in scored)
-    ))
-
-
-def _handicap_weight_adjusted_performance(
-    horse: Dict[str, Any],
-    race: Dict[str, Any],
-) -> float | None:
-    """Geçmişteki gerçek bitirişleri, taşınan kilo farkına temkinli düzeltir."""
-    target_date = race.get("date")
-    today_weight = _rating_target_weight(horse)
-    if today_weight is None:
-        return None
-    values = []
-    for row in _rating_history_before_target(horse, target_date):
-        place = _rating_place_number(_rating_row_value(row, [
-            "place", "sira", "Sıra", "S", "finishPosition",
-            "finish_position", "rank", "position"
-        ]))
-        past_weight = _rating_row_weight(row)
-        if place is None or past_weight is None:
-            continue
-        # 4 puan/kg yerine 1 puan/kg: kilo etkisi aşırı büyütülmez.
-        # At geçmişte daha ağır kiloyla iyi bitirdiyse bugünkü kilo lehine sayılır.
-        adjusted = _rating_finish_points(place) + (past_weight - today_weight) * 1.0
-        values.append((
-            max(0.0, min(100.0, adjusted)),
-            _rating_recency_factor(row, target_date)
-        ))
-    if not values:
-        return None
-    return sum(v * w for v, w in values) / sum(w for _, w in values)
-
-
-def _calculate_handicap_rating(horses: List[Dict[str, Any]], race: Dict[str, Any]) -> List[Dict[str, Any]]:
-    if not _is_handicap_race(race):
-        return []
-    target_date = race.get("date")
-    target_distance = _number(race.get("distance"))
-    target_surface = display_value(race.get("surface"), "")
-    current_hp_values = [_handicap_hp_value(get_horse_hp(h)) for h in horses if isinstance(h, dict)]
-    results = []
-    for idx, horse in enumerate(horses):
-        if not isinstance(horse, dict):
-            continue
-        history = _rating_history_before_target(horse, target_date)
-        if not history:
-            continue
-
-        hp = _handicap_hp_value(get_horse_hp(horse))
-        hp_change = _handicap_hp_change(horse, target_date)
-        hp_relative = _handicap_field_percentile(hp, current_hp_values, True) if hp is not None else None
-        hp_change_score = (max(0.0, min(100.0, 50.0 + hp_change * 4.0)) if hp_change is not None else None)
-        hp_parts = [x for x in (hp_relative, hp_change_score) if x is not None]
-        hp_score = sum(hp_parts) / len(hp_parts) if hp_parts else None
-
-        shared = any(
-            _rating_shared_race_keys(horse, other, target_date)
-            for other in horses if isinstance(other, dict) and other is not horse
-        )
-        form_score = _handicap_recent_form(horse, target_date)
-        distance_rows = [r for r in history if _rating_distance(r) is not None and
-                         _rating_surface(_rating_row_value(r, ["surface", "pist", "Pist", "Surface", "trackSurface", "track_surface", "surfaceType", "surface_type", "trackType", "track_type"])) == _rating_surface(target_surface)]
-        class_rows = [r for r in history if _rating_class_value(r) is not None]
-
-        components = {
-            "Güncel Form": form_score,
-            "Pist / Mesafe Performansı": _handicap_comparable_performance(horse, race),
-            "Ortak Rakip": _rating_common_opponent_score(horse, horses, target_date) if shared else None,
-            "Kilo Ayarlı Performans": _handicap_weight_adjusted_performance(horse, race),
-            "Sınıf Uyumu": _rating_class_score(horse, race, target_date) if class_rows else None,
-        }
-        available = [(name, value, _HANDICAP_COMPONENT_WEIGHTS[name])
-                     for name, value in components.items()
-                     if value is not None and math.isfinite(float(value))]
-        if not available:
-            continue
-        total_weight = sum(weight for _, _, weight in available)
-        score = sum(float(value) * weight for _, value, weight in available) / total_weight
-        results.append({
-            "horse_index": idx,
-            "score": round(max(0.0, min(100.0, score)), 2),
-            "components": components,
-            "available_components": len(available),
-            "available_weight_pct": round(total_weight * 100.0, 1),
-            "missing_components": [name for name, value in components.items() if value is None],
-        })
-    results.sort(key=lambda item: (-item["score"], item["horse_index"]))
-    for rank, item in enumerate(results, 1):
-        item["rank"] = rank
-    return results
-
-
 def _calculate_rating_for_race(
     horses: List[Dict[str, Any]],
     race: Dict[str, Any],
@@ -3239,15 +2913,6 @@ def _calculate_rating_for_race(
         if not eligible_history:
             continue
 
-        class_fit = _rating_class_score(horse, race, target_date)
-        # GÜNCEL SINIF farkı da REYTİNG'in sınıf bileşenine girer.
-        # Fark -100..+100 bandından 0..100'e çevrilir; pozitif fark avantajdır.
-        current_class_result = calculate_guncel_sinif(horse, target_date, race)
-        class_diff = current_class_result.get("difference")
-        if isinstance(class_diff, (int, float)) and math.isfinite(float(class_diff)):
-            current_class_fit = max(0.0, min(100.0, 50.0 + float(class_diff) * 0.5))
-            class_fit = 0.60 * class_fit + 0.40 * current_class_fit
-
         components = {
             "Ortak Rakip + Kilo": _rating_common_opponent_score(horse, horses, target_date),
             "Kilo Uyumu": _rating_weight_score(horse, horses, target_date),
@@ -3255,7 +2920,7 @@ def _calculate_rating_for_race(
             "Pist / Mesafe": _rating_distance_component(
                 horse, target_distance, target_surface, target_date
             ),
-            "Sınıf Uyumu": class_fit,
+            "Sınıf Uyumu": _rating_class_score(horse, race, target_date),
         }
 
         # Veri varlığını bileşen bazında doğrula. Kaynak veri yoksa 50 puan
@@ -3294,12 +2959,11 @@ def _calculate_rating_for_race(
         }
         if not available:
             continue
-        dynamic_rating_weights = _rating_condition_weights(race)
-        weight_total = sum(dynamic_rating_weights[key] for key in available)
+        weight_total = sum(_RATING_WEIGHTS[key] for key in available)
         if weight_total <= 0:
             continue
         score = sum(
-            float(available[key]) * (dynamic_rating_weights[key] / weight_total)
+            float(available[key]) * (_RATING_WEIGHTS[key] / weight_total)
             for key in available
         )
 
@@ -3309,7 +2973,6 @@ def _calculate_rating_for_race(
             "components": {k: (round(float(v), 2) if isinstance(v, (int, float)) and math.isfinite(float(v)) else None) for k,v in components.items()},
             "available_components": len(available),
             "available_weight_pct": round(weight_total * 100, 2),
-            "condition_weights_pct": {k: round(v * 100, 1) for k, v in dynamic_rating_weights.items()},
         })
 
     results.sort(key=lambda x: (-x["score"], x["horse_index"]))
@@ -4775,53 +4438,7 @@ else:
     rating_results = calculate_rating_cached(_ranking_input, selected_race, _analysis_cache_buster)
     rating_by_index = {item["horse_index"]: item for item in rating_results}
 
-    # Handikap reytingi yalnız Handikap koşularında ayrı motor olarak hesaplanır.
-    handicap_race_active = _is_handicap_race(selected_race)
-    handicap_results = _calculate_handicap_rating(_ranking_input, selected_race) if handicap_race_active else []
-    handicap_by_index = {item["horse_index"]: item for item in handicap_results}
-
-    if handicap_race_active:
-        with st.expander("🏇 HANDİKAP REYTİNG BİLEŞEN TEŞHİSİ", expanded=False):
-            _handicap_debug_rows = []
-            for _hi, _hh in enumerate(_ranking_input):
-                if not isinstance(_hh, dict):
-                    continue
-                _hr = handicap_by_index.get(_hi, {})
-                _hc = _hr.get("components", {})
-                _handicap_debug_rows.append({
-                    "At No": get_horse_number(_hh, _hi + 1),
-                    "At": get_horse_name(_hh),
-                    "HANDİKAP REYTİNG": _hr.get("score", "HESAPLANMADI"),
-                    **{key: _hc.get(key) for key in _HANDICAP_COMPONENT_WEIGHTS},
-                    "Kullanılan bileşen": _hr.get("available_components", 0),
-                    "Kullanılan ağırlık %": _hr.get("available_weight_pct", 0),
-                    "Eksik bileşenler": ", ".join(_hr.get("missing_components", [])) or "Yok",
-                })
-            if _handicap_debug_rows:
-                _handicap_debug_df = pd.DataFrame(_handicap_debug_rows)
-                _handicap_debug_config = {
-                    "At No": st.column_config.NumberColumn("No", width="small"),
-                    "At": st.column_config.TextColumn("At", width="medium"),
-                    "HANDİKAP REYTİNG": st.column_config.NumberColumn("HANDİKAP REYTİNG", format="%.2f", width="medium"),
-                    "Kilo Avantajı": st.column_config.NumberColumn("Kilo Avantajı", format="%.1f", width="small"),
-                    "Kilo Ayarlı Performans": st.column_config.NumberColumn("Kilo Ayarlı Performans", format="%.1f", width="medium"),
-                    "Ortak Rakip": st.column_config.NumberColumn("Ortak Rakip", format="%.1f", width="small"),
-                    "Güncel Form": st.column_config.NumberColumn("Güncel Form", format="%.1f", width="small"),
-                    "Pist / Mesafe Performansı": st.column_config.NumberColumn("Pist / Mesafe Performansı", format="%.1f", width="medium"),
-                    "Sınıf Uyumu": st.column_config.NumberColumn("Sınıf Uyumu", format="%.1f", width="small"),
-                    "Kullanılan bileşen": st.column_config.NumberColumn("Bileşen", width="small"),
-                    "Kullanılan ağırlık %": st.column_config.NumberColumn("Kullanılan %", format="%.1f", width="small"),
-                    "Eksik bileşenler": st.column_config.TextColumn("Eksik bileşenler", width="large"),
-                }
-                st.dataframe(
-                    _handicap_debug_df, use_container_width=True, hide_index=True,
-                    column_config=_handicap_debug_config,
-                    height=min(520, 52 + len(_handicap_debug_df) * 38),
-                )
-            else:
-                st.info("Hedef tarihten önce puanlanabilir geçmiş yarış kaydı bulunamadı.")
-
-    # REYTİNG TEŞHİS TABLOSU: kullanıcı tıklayınca açılır; başlangıçta kapalıdır.
+    # REYTİNG TEŞHİS TABLOSU: gerçek motor ara puanlarını ve eksik bileşenleri gösterir.
     # Yalnızca görüntüleme amaçlıdır; REYTİNG hesabını veya sıralamayı değiştirmez.
     with st.expander("🔎 REYTİNG BİLEŞEN TEŞHİSİ — ara puanlar ve eksik veriler", expanded=False):
         _rating_debug_rows = []
@@ -4888,8 +4505,6 @@ else:
     # ========================================================
     # TJK YENİ ANA TABLO — TIKLANABİLİR SATIR + SIRALAMA/FİLTRE
     # ========================================================
-    # AGF, aynı program indirmesiyle gelen at kaydından okunur.
-
     target_year = selected_date.year
     table_rows = []
 
@@ -4925,42 +4540,12 @@ else:
         rating_result = rating_by_index.get(horse_index, {})
         rating_score = rating_result.get("score", "—")
 
-        # GÜÇ PUANI GİRDİLERİ
-        # Güç artık ham puan ölçeklerini doğrudan toplamaz. Her bağımsız
-        # göstergenin yarış içindeki yüzdelik sırası birleştirilir:
-        # BİZİM SKOR %65, REYTİNG %27, HP %6, AGF %2.
-        # Böylece 500'lük skorun ölçek üstünlüğü, tek bir uç değer veya
-        # sınıf farkının iki kez sayılması sıralamayı bozmaz.
-        def _power_num(value):
-            if value is None or isinstance(value, bool):
-                return None
-            text = str(value).strip().replace(",", ".")
-            match = re.search(r"-?\d+(?:\.\d+)?", text)
-            if not match:
-                return None
-            try:
-                parsed = float(match.group(0))
-                return parsed if math.isfinite(parsed) else None
-            except Exception:
-                return None
-
-        _power_bizim = _power_num(r.get("score"))
-        _power_rating = _power_num(rating_score)
-        _power_hp = _power_num(get_horse_hp(horse))
-        _power_agf = _power_num(get_horse_agf(horse))
-        _power_class_diff = _power_num(current_class_result.get("difference"))
-
         table_rows.append({
             "_horse_index": horse_index,
             "_horse_no": int(get_horse_number(horse, horse_index + 1)),
-            "_power_score": None,
-            "_power_rank": None,
-            "_power_bizim": _power_bizim,
-            "_power_rating": _power_rating,
-            "_power_hp": _power_hp,
-            "_power_agf": _power_agf,
-            "_power_class_diff": _power_class_diff,
             "_rank": int(r["rank"]) if str(r["rank"]).isdigit() else 999999,
+            # No = TJK'nın gerçek programdaki AT NUMARASI.
+            # Analiz sırası ile at numarasını birbirine karıştırma.
             "No": int(get_horse_number(horse, horse_index + 1)),
             "At İsmi": "\n".join(
                 [x for x in (
@@ -4992,10 +4577,6 @@ else:
                 if r.get("score") is not None else "—"
             ),
             "REYTİNG": rating_score,
-            "HANDİKAP REYTİNG": (
-                handicap_by_index.get(horse_index, {}).get("score", "—")
-                if handicap_race_active else None
-            ),
             "GÜNCEL SINIF": current_class,
             "SON GALOP": workout_display(horse),
             "SON KOŞU": last_race_display(horse),
@@ -5005,131 +4586,18 @@ else:
             "Antrenör": trainer or "-",
         })
 
-    # GÜÇ — ölçekten bağımsız yüzdelik sıra birleştirmesi.
-    # Yüksek değer daha iyi kabul edilir. Eksik gösterge için puan uydurulmaz;
-    # mevcut göstergelerin ağırlıkları kendi aralarında normalize edilir.
-    # GÜÇ ağırlıkları koşu şartına göre dinamik seçilir. REYTİNG ve
-    # GÜNCEL SINIF açık girdidir; HP/AGF yardımcı ve düşük ağırlıktadır.
-    _power_condition = _BIZIM_MODULE.normalize_race_group(get_race_condition(selected_race))
-    _power_profiles = {
-        "MAIDEN": (0.48, 0.32, 0.12, 0.04, 0.04),
-        "S3": (0.48, 0.32, 0.12, 0.04, 0.04),
-        "S4": (0.46, 0.34, 0.12, 0.04, 0.04),
-        "S5": (0.44, 0.35, 0.13, 0.04, 0.04),
-        "H15": (0.46, 0.32, 0.14, 0.04, 0.04),
-        "H16": (0.44, 0.34, 0.14, 0.04, 0.04),
-        "H17": (0.42, 0.35, 0.15, 0.04, 0.04),
-        "KV7": (0.42, 0.36, 0.14, 0.04, 0.04),
-        "KV8": (0.40, 0.37, 0.15, 0.04, 0.04),
-        "KV9": (0.38, 0.38, 0.16, 0.04, 0.04),
-        "G1": (0.35, 0.40, 0.17, 0.04, 0.04),
-        "G2": (0.38, 0.38, 0.16, 0.04, 0.04),
-        "G3": (0.40, 0.37, 0.15, 0.04, 0.04),
-        "A1": (0.38, 0.38, 0.16, 0.04, 0.04),
-        "A2": (0.40, 0.37, 0.15, 0.04, 0.04),
-        "A3": (0.42, 0.35, 0.15, 0.04, 0.04),
-    }
-    if _power_condition in _power_profiles:
-        _power_weights = _power_profiles[_power_condition]
-    elif _power_condition.startswith("H"):
-        _power_weights = (0.44, 0.34, 0.14, 0.04, 0.04)
-    elif _power_condition.startswith("KV"):
-        _power_weights = (0.40, 0.37, 0.15, 0.04, 0.04)
-    elif _power_condition.startswith("S"):
-        _power_weights = (0.46, 0.33, 0.13, 0.04, 0.04)
-    elif _power_condition.startswith(("G", "A")):
-        _power_weights = (0.38, 0.38, 0.16, 0.04, 0.04)
-    else:
-        _power_weights = (0.44, 0.34, 0.14, 0.04, 0.04)
-    _power_specs = (
-        ("_power_bizim", _power_weights[0]),
-        ("_power_rating", _power_weights[1]),
-        ("_power_class_diff", _power_weights[2]),
-        ("_power_hp", _power_weights[3]),
-        ("_power_agf", _power_weights[4]),
-    )
-
-    def _power_percentiles(rows, field):
-        valid = [
-            (idx, float(row[field]))
-            for idx, row in enumerate(rows)
-            if row.get(field) is not None and math.isfinite(float(row[field]))
-        ]
-        if not valid:
-            return {}
-        ordered = sorted(valid, key=lambda item: item[1], reverse=True)
-        n = len(ordered)
-        out = {}
-        pos = 0
-        while pos < n:
-            end = pos + 1
-            while end < n and abs(ordered[end][1] - ordered[pos][1]) < 1e-9:
-                end += 1
-            # Eşit puanlara aynı ortalama sıra verilir.
-            average_rank = ((pos + 1) + end) / 2.0
-            percentile = 100.0 if n == 1 else 100.0 * (n - average_rank) / (n - 1)
-            for j in range(pos, end):
-                out[ordered[j][0]] = percentile
-            pos = end
-        return out
-
-    _power_percentile_maps = {
-        field: _power_percentiles(table_rows, field)
-        for field, _weight in _power_specs
-    }
-
-    for _idx, _row in enumerate(table_rows):
-        _weighted_total = 0.0
-        _available_weight = 0.0
-        for _field, _weight in _power_specs:
-            _percentile = _power_percentile_maps.get(_field, {}).get(_idx)
-            if _percentile is None:
-                continue
-            _weighted_total += _percentile * _weight
-            _available_weight += _weight
-        if _available_weight > 0:
-            _percentile_total = _weighted_total / _available_weight
-            _row["_power_score"] = round(45.0 + 55.0 * _percentile_total / 100.0, 1)
-        else:
-            _row["_power_score"] = None
-
-    _ranked_power_rows = sorted(
-        (row for row in table_rows if row.get("_power_score") is not None),
-        key=lambda row: (-float(row["_power_score"]), int(row.get("_horse_index", 999999))),
-    )
-    for _power_rank, _row in enumerate(_ranked_power_rows, 1):
-        _row["_power_rank"] = _power_rank
-
     # KRİTİK: Ana tablo sırası TJK bülteninden gelen horses listesidir.
     # At numarasına, skora veya analiz rank'ına göre yeniden sıralama YOK.
     # _horse_index bülten sırasını temsil eder.
     table_rows.sort(key=lambda row: int(row.get("_horse_index", 999999)))
 
     df = pd.DataFrame(table_rows)
-    # GÜÇ sayısal bir alan olarak görünür: başlığa tıklanarak artan/azalan sıralanabilir.
-    for _row in table_rows:
-        _row["GÜÇ"] = (
-            round(float(_row["_power_score"]), 1)
-            if _row.get("_power_score") is not None else None
-        )
-
     display_columns = [
         "No", "At İsmi", "Yaş", "Orijin (Baba-Anne)", "Kilo", "Jokey",
-        "Sahip / Antrenör", "St", "HP", "Son 6 Y.", "KGS", "s20", "EİD", "Gny",
-        "AGF", "GÜÇ", "BİZİM SKOR", "REYTİNG",
-        *(["HANDİKAP REYTİNG"] if handicap_race_active else []), "GÜNCEL SINIF",
+        "Sahip / Antrenör", "St", "HP", "Son 6 Y.", "KGS", "s20", "EİD", "Gny", "AGF",
+        "BİZİM SKOR", "REYTİNG", "GÜNCEL SINIF",
         "SON GALOP", "SON KOŞU", "BU YIL KAZANÇ", "TOPLAM KAZANÇ",
     ]
-    if handicap_race_active:
-        # Handikap koşusunda varsayılan sıralama HANDİKAP REYTİNG değil,
-        # GÜÇ puanıdır. En yüksek GÜÇ puanı ilk satırda görünür.
-        table_rows.sort(
-            key=lambda row: (
-                row.get("_power_score") is None,
-                -(float(row.get("_power_score") or 0.0)),
-                int(row.get("_horse_index", 999999)),
-            )
-        )
     df = pd.DataFrame(table_rows)
     df_display = df[display_columns].copy()
     df_display["No"] = pd.to_numeric(df_display["No"], errors="coerce").fillna(0).astype(int)
@@ -5141,19 +4609,8 @@ else:
     # TJK veri modeli ve sıralama mantığı Python tarafında aynen korunur.
     # _horse_index ve _last_surface seçim/render işlemleri için gizli alandır.
     df_grid = df_display.copy()
-    # Handikap koşusunda GÜÇ sırası Python tarafında kuruldu; burada
-    # HANDİKAP REYTİNG'e göre ikinci kez sıralama yapılmaz.
-    if handicap_race_active:
-        _meta = df.loc[df_grid.index, ["_race_finish", "_horse_index", "_power_score", "_power_rank"]].copy()
-        df_grid = df_grid.reset_index(drop=True)
-        _meta = _meta.reset_index(drop=True)
-        for _meta_col in _meta.columns:
-            df_grid[_meta_col] = _meta[_meta_col].values
-    else:
-        df_grid["_race_finish"] = df["_race_finish"].values
-        df_grid["_horse_index"] = df["_horse_index"].values
-        df_grid["_power_score"] = df["_power_score"].values
-        df_grid["_power_rank"] = df["_power_rank"].values
+    df_grid["_race_finish"] = df["_race_finish"].values
+    df_grid["_horse_index"] = df["_horse_index"].values
     df_grid["_last_surface"] = [
         str((((horses[int(hidx)].get("_last_race") or {}).get("surface")) or ((horses[int(hidx)].get("_last_race") or {}).get("pist")) or ""))
         if str(hidx).strip().lstrip("-").isdigit() and 0 <= int(hidx) < len(horses) and isinstance(horses[int(hidx)], dict) else ""
@@ -5248,9 +4705,6 @@ else:
     .ag-theme-streamlit .ag-row .ag-cell {
         background: inherit !important;
         vertical-align: middle !important;
-        /* Satırlar arasında belirgin ama gözü yormayan ayırıcı çizgi. */
-        border-bottom: 1px solid #c7d0da !important;
-        box-shadow: inset 0 -1px 0 rgba(255,255,255,.55);
     }
     .ag-theme-streamlit .ag-row .ag-cell.ri-left-centered-cell {
         display: flex !important;
@@ -5276,6 +4730,7 @@ else:
             root.style.height = '100%';
             root.style.display = 'flex';
             root.style.flexDirection = 'column';
+            root.style.alignItems = 'flex-start';
             root.style.justifyContent = 'center';
             root.style.textAlign = 'left';
             root.style.overflow = 'hidden';
@@ -5283,128 +4738,45 @@ else:
             root.style.boxSizing = 'border-box';
 
             const parts = String(params.value ?? '').split(/\r?\n/).filter(x => x !== '');
-            const rawPowerValue = params.data ? params.data._power_score : null;
-            const rawPower = (rawPowerValue === null || rawPowerValue === undefined || rawPowerValue === '')
-                ? NaN : Number(rawPowerValue);
-
-            const nameBand = document.createElement('div');
-            nameBand.style.position = 'relative';
-            nameBand.style.display = 'flex';
-            nameBand.style.alignItems = 'center';
-            nameBand.style.width = '100%';
-            nameBand.style.minWidth = '0';
-            nameBand.style.minHeight = '31px';
-            nameBand.style.boxSizing = 'border-box';
-            nameBand.style.overflow = 'hidden';
-            nameBand.style.borderRadius = '3px';
-            nameBand.style.background = '#202733';
-
-            let power = null;
-            let fillColor = '#657080';
-            const powerRank = params.data && params.data._power_rank !== undefined
-                ? Number(params.data._power_rank) : NaN;
-            if (Number.isFinite(rawPower)) {
-                power = Math.max(0, Math.min(100, rawPower));
-                // Kullanıcının belirlediği sabit güç aralıkları:
-                // 85-100 mat koyu yeşil, 68-85 turuncu,
-                // 55-68 sarı, 55 altı kırmızı.
-                if (power >= 85) {
-                    fillColor = '#285b38';
-                } else if (power >= 68) {
-                    fillColor = '#d97706';
-                } else if (power >= 55) {
-                    fillColor = '#e3bd32';
-                } else {
-                    fillColor = '#b4232f';
-                }
-            }
-
-            const fill = document.createElement('div');
-            fill.style.position = 'absolute';
-            fill.style.left = '0';
-            fill.style.top = '0';
-            fill.style.bottom = '0';
-            fill.style.width = (power === null ? 0 : power) + '%';
-            fill.style.background = fillColor;
-            fill.style.opacity = '0.96';
-            fill.style.zIndex = '0';
-            nameBand.appendChild(fill);
-
             const nameLine = document.createElement('div');
-            nameLine.style.position = 'relative';
-            nameLine.style.zIndex = '1';
             nameLine.style.display = 'flex';
-            nameLine.style.alignItems = 'center';
+            nameLine.style.alignItems = 'baseline';
             nameLine.style.width = '100%';
             nameLine.style.minWidth = '0';
-            nameLine.style.height = '31px';
-            nameLine.style.padding = '0 33px 0 5px';
-            nameLine.style.boxSizing = 'border-box';
             nameLine.style.overflow = 'hidden';
             nameLine.style.whiteSpace = 'nowrap';
 
             const base = document.createElement('span');
             base.textContent = parts.length ? parts[0] : '';
-            base.style.color = '#ffffff';
-            base.style.fontWeight = '950';
-            base.style.fontSize = '15px';
+            base.style.color = '#d40000';
+            base.style.fontWeight = '900';
+            base.style.fontSize = '13px';
             base.style.whiteSpace = 'nowrap';
             base.style.overflow = 'hidden';
             base.style.textOverflow = 'clip';
-            base.style.minWidth = '0';
-            base.style.textShadow = '1px 1px 2px #111827, -1px -1px 1px #111827';
-            base.style.flex = '0 1 auto';
             nameLine.appendChild(base);
 
             const result = String((params.data && params.data._race_finish) || '').trim();
             if (result) {
                 const wrap = document.createElement('span');
-                wrap.style.marginLeft = '3px';
-                wrap.style.fontSize = '11px';
+                wrap.style.marginLeft = '4px';
+                wrap.style.fontSize = '12px';
                 wrap.style.fontWeight = '950';
                 wrap.style.whiteSpace = 'nowrap';
                 wrap.style.flex = '0 0 auto';
                 const m = result.match(/^\((.*?)\)$/);
                 if (m) {
-                    const l = document.createElement('span');
-                    l.textContent = '('; l.style.color = '#ffffff'; l.style.textShadow = '1px 1px 2px #111827';
-                    const v = document.createElement('span');
-                    v.textContent = m[1]; v.style.color = '#ffffff'; v.style.fontWeight = '950'; v.style.textShadow = '1px 1px 2px #111827';
-                    const rr = document.createElement('span');
-                    rr.textContent = ')'; rr.style.color = '#ffffff'; rr.style.textShadow = '1px 1px 2px #111827';
+                    const l = document.createElement('span'); l.textContent = '('; l.style.color = '#1565c0';
+                    const v = document.createElement('span'); v.textContent = m[1]; v.style.color = '#126b2f'; v.style.fontWeight = '950';
+                    const rr = document.createElement('span'); rr.textContent = ')'; rr.style.color = '#1565c0';
                     wrap.appendChild(l); wrap.appendChild(v); wrap.appendChild(rr);
                 } else {
                     wrap.textContent = result;
-                    wrap.style.color = '#ffffff'; wrap.style.textShadow = '1px 1px 2px #111827';
+                    wrap.style.color = '#126b2f';
                 }
                 nameLine.appendChild(wrap);
             }
-            nameBand.appendChild(nameLine);
-
-            if (power !== null) {
-                const badge = document.createElement('span');
-                badge.textContent = Math.round(power).toString();
-                badge.style.position = 'absolute';
-                badge.style.right = '3px';
-                badge.style.top = '50%';
-                badge.style.transform = 'translateY(-50%)';
-                badge.style.zIndex = '2';
-                badge.style.minWidth = '27px';
-                badge.style.padding = '2px 3px';
-                badge.style.boxSizing = 'border-box';
-                badge.style.textAlign = 'center';
-                badge.style.borderRadius = '6px';
-                badge.style.background = '#111827';
-                badge.style.color = '#ffffff';
-                badge.style.fontSize = '11px';
-                badge.style.lineHeight = '15px';
-                badge.style.fontWeight = '950';
-                badge.style.border = '1px solid ' + fillColor;
-                badge.style.boxShadow = '0 0 4px ' + fillColor;
-                nameBand.appendChild(badge);
-            }
-
-            root.appendChild(nameBand);
+            root.appendChild(nameLine);
 
             for (let i = 1; i < parts.length; i++) {
                 const span = document.createElement('span');
@@ -5416,10 +4788,9 @@ else:
                 span.style.overflow = 'hidden';
                 span.style.textOverflow = 'clip';
                 span.style.display = 'block';
-                span.style.fontSize = '11px';
+                span.style.fontSize = '12px';
                 root.appendChild(span);
             }
-
             this.eGui = root;
         }
         refresh(params) { return false; }
@@ -5659,7 +5030,7 @@ else:
             root.style.lineHeight = '1.0';
 
             const v = String(params.value ?? '').trim();
-            const m = v.match(/^([\s\S]*?)(?:\s*(\+\s*\d+(?:[.,]\d+)?))\s*$/);
+            const m = v.match(/^(.*?)(?:\s*(\+\s*\d+(?:[.,]\d+)?))\s*$/);
 
             const base = document.createElement('span');
             base.textContent = m ? m[1].trim() : v;
@@ -6065,7 +5436,7 @@ else:
     selected_horse = None
 
     grid_options = {
-        "rowHeight": 60,
+        "rowHeight": 52,
         "headerHeight": 38,
         "domLayout": "autoHeight",
         "suppressRowClickSelection": True,
@@ -6189,7 +5560,7 @@ else:
 
     # Sabit sütunlar.
     gb.configure_column("No", header_name="No", pinned="left", width=62, minWidth=55, maxWidth=75, type=["numericColumn"], cellStyle=JsCode("function(params){return {color:'#000000',fontWeight:'900'};}"))
-    gb.configure_column("At İsmi", header_name="At İsmi", pinned="left", width=205, minWidth=190, maxWidth=220, resizable=False, cellRenderer=horse_name_renderer, cellClass="ri-left-centered-cell")
+    gb.configure_column("At İsmi", header_name="At İsmi", pinned="left", width=145, minWidth=145, maxWidth=145, resizable=False, cellRenderer=horse_name_renderer, cellClass="ri-left-centered-cell")
     gb.configure_column("Yaş", width=55, minWidth=55, maxWidth=55, resizable=False, cellStyle=JsCode("function(params){return {color:'#000000',fontWeight:'900'};}"), cellClass="ri-left-centered-cell")
     gb.configure_column("Orijin (Baba-Anne)", width=165, minWidth=165, maxWidth=165, resizable=False, cellRenderer=origin_renderer, cellClass="ri-left-centered-cell")
     gb.configure_column("Kilo", width=75, minWidth=75, maxWidth=75, resizable=False, cellRenderer=weight_renderer, cellClass="ri-left-centered-cell")
@@ -6334,8 +5705,8 @@ else:
                     border = '#d6a900';
                     fg = '#111111';
                 }
-                // Kırmızı/mor/yeşil dolgularda yazı kontrast için beyaz; sarı dolgu siyah.
-                if (value < 0) fg = (bg === '#f3c84b') ? '#111111' : '#ffffff';
+                // Son yazı rengi kuralı: negatif kırmızı, pozitif beyaz, sıfır normal.
+                if (value < 0) fg = '#ff0000';
                 else if (value > 0) fg = '#ffffff';
                 else fg = '#111111';
             }
@@ -6367,7 +5738,7 @@ else:
 
             const scoreText = String(params.value == null ? '' : params.value);
             const digits = scoreText.replace(/[^0-9]/g, '').length;
-            const fontSize = digits >= 6 ? 11 : (digits >= 5 ? 12 : 13);
+            const fontSize = digits >= 6 ? 13 : (digits >= 5 ? 14 : 15);
             const isScoreCell = field === 'BİZİM SKOR' || field === 'REYTİNG';
             const badge = document.createElement('span');
             badge.textContent = scoreText;
@@ -6376,7 +5747,7 @@ else:
             badge.style.justifyContent = 'center';
             badge.style.boxSizing = 'border-box';
             badge.style.background = bg;
-            badge.style.border = '2px solid ' + border;
+            badge.style.border = '3px solid ' + border;
             badge.style.color = fg;
             badge.style.fontWeight = '900';
             badge.style.fontSize = fontSize + 'px';
@@ -6390,7 +5761,7 @@ else:
                 // Puan renkleri dikdörtgen hücre alanını doldurur; GÜNCEL SINIF dairesi korunur.
                 badge.style.width = '100%';
                 badge.style.height = '100%';
-                badge.style.minHeight = '28px';
+                badge.style.minHeight = '30px';
                 badge.style.borderRadius = '4px';
                 root.style.padding = '1px 2px';
             } else {
@@ -6409,159 +5780,10 @@ else:
     }
     """)
 
-    gb.configure_column(
-        "BİZİM SKOR", width=94, minWidth=88, maxWidth=100,
-        cellRenderer=_score_circle_renderer,
-        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0',overflow:'hidden'};}")
-    )
-
-    # GÜÇ: gerçek sayısal hücre; başlığa tıklayarak güç puanına göre sıralanır.
-    _power_bar_renderer = JsCode(r"""
-    class PowerBarRenderer {
-        init(params) {
-            const root = document.createElement('div');
-            root.style.width = '100%';
-            root.style.height = '100%';
-            root.style.display = 'flex';
-            root.style.alignItems = 'center';
-            root.style.justifyContent = 'center';
-            root.style.padding = '0';
-            root.style.boxSizing = 'border-box';
-            root.style.overflow = 'hidden';
-
-            const raw = params.value;
-            const value = (raw === null || raw === undefined || raw === '') ? NaN : Number(raw);
-            if (!Number.isFinite(value)) {
-                root.textContent = '—';
-                root.style.fontWeight = '800';
-                this.eGui = root;
-                return;
-            }
-
-            let bg = '#b4232f';
-            let border = '#8f1722';
-            let fg = '#ffffff';
-            if (value >= 85) {
-                bg = '#285b38'; border = '#173d25'; fg = '#ffffff';
-            } else if (value >= 68) {
-                bg = '#d97706'; border = '#a65305'; fg = '#ffffff';
-            } else if (value >= 55) {
-                bg = '#e3bd32'; border = '#b38e13'; fg = '#171717';
-            }
-
-            const badge = document.createElement('div');
-            badge.textContent = value.toFixed(1);
-            badge.style.width = '100%';
-            badge.style.minWidth = '0';
-            badge.style.height = '100%';
-            badge.style.minHeight = '32px';
-            badge.style.display = 'flex';
-            badge.style.alignItems = 'center';
-            badge.style.justifyContent = 'center';
-            badge.style.boxSizing = 'border-box';
-            badge.style.border = '1px solid ' + border;
-            badge.style.borderRadius = '2px';
-            badge.style.background = bg;
-            badge.style.color = fg;
-            badge.style.fontWeight = '950';
-            badge.style.fontSize = '13px';
-            badge.style.whiteSpace = 'nowrap';
-            badge.style.overflow = 'hidden';
-            root.appendChild(badge);
-            this.eGui = root;
-        }
-        getGui() { return this.eGui; }
-        refresh() { return false; }
-    }
-    """)
-    gb.configure_column(
-        "GÜÇ", header_name="GÜÇ", width=88, minWidth=82, maxWidth=96,
-        sortable=True, filter="agNumberColumnFilter",
-        cellRenderer=_power_bar_renderer,
-        comparator=JsCode(r"""
-            function(a,b) {
-                var x = (a === null || a === undefined || a === '') ? null : Number(a);
-                var y = (b === null || b === undefined || b === '') ? null : Number(b);
-                if (x === null && y === null) return 0;
-                if (x === null) return 1;
-                if (y === null) return -1;
-                return x-y;
-            }
-        """),
-        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'0',overflow:'hidden'};}")
-    )
-    gb.configure_column(
-        "REYTİNG", width=90, minWidth=84, maxWidth=96,
-        cellRenderer=_score_circle_renderer,
-        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0',overflow:'hidden'};}")
-    )
-
-    # HANDİKAP REYTİNG: standart REYTİNG'den ayrı, okunaklı geniş sütun.
-    # Önceki sürümde bu alan varsayılan AG Grid genişliği/stiliyle kaldığı için
-    # başlık ve puanlar sıkışıyor, açık zeminde yeterince belirgin görünmüyordu.
-    _handicap_rating_renderer = JsCode(r"""
-    class HandicapRatingRenderer {
-        init(params) {
-            const root = document.createElement('div');
-            root.style.width = '100%';
-            root.style.height = '100%';
-            root.style.minHeight = '34px';
-            root.style.display = 'flex';
-            root.style.alignItems = 'center';
-            root.style.justifyContent = 'center';
-            root.style.boxSizing = 'border-box';
-            root.style.padding = '3px 5px';
-            root.style.overflow = 'hidden';
-            const raw = params.value;
-            const value = (raw === null || raw === undefined || raw === '' || raw === '—') ? NaN : Number(raw);
-            if (!Number.isFinite(value)) {
-                const missing = document.createElement('span');
-                missing.textContent = '—';
-                missing.style.color = '#505b68';
-                missing.style.fontSize = '14px';
-                missing.style.fontWeight = '800';
-                root.appendChild(missing);
-                this.eGui = root;
-                return;
-            }
-            let bg = '#b4232f', fg = '#ffffff', border = '#8f1722';
-            if (value >= 80) { bg = '#176b3a'; border = '#10532c'; }
-            else if (value >= 65) { bg = '#2877b8'; border = '#155b94'; }
-            else if (value >= 50) { bg = '#e4b936'; fg = '#171717'; border = '#b68c16'; }
-            else { bg = '#c7473d'; border = '#982b25'; }
-            const badge = document.createElement('div');
-            badge.textContent = value.toFixed(2);
-            badge.title = 'Handikap Reyting: ' + value.toFixed(2) + ' / 100';
-            badge.style.width = '100%';
-            badge.style.minHeight = '29px';
-            badge.style.display = 'flex';
-            badge.style.alignItems = 'center';
-            badge.style.justifyContent = 'center';
-            badge.style.boxSizing = 'border-box';
-            badge.style.border = '1px solid ' + border;
-            badge.style.borderRadius = '4px';
-            badge.style.background = bg;
-            badge.style.color = fg;
-            badge.style.fontSize = '14px';
-            badge.style.fontWeight = '950';
-            badge.style.fontVariantNumeric = 'tabular-nums';
-            badge.style.letterSpacing = '.2px';
-            badge.style.whiteSpace = 'nowrap';
-            root.appendChild(badge);
-            this.eGui = root;
-        }
-        getGui() { return this.eGui; }
-        refresh() { return false; }
-    }
-    """)
-    if handicap_race_active:
-        gb.configure_column(
-            "HANDİKAP REYTİNG", header_name="HANDİKAP",
-            width=100, minWidth=100, maxWidth=100, resizable=False,
-            sortable=True, filter="agNumberColumnFilter",
-            cellRenderer=_handicap_rating_renderer,
-            cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 3px',overflow:'hidden'};}")
-        )
+    gb.configure_column("BİZİM SKOR", width=120, minWidth=110, cellRenderer=_score_circle_renderer,
+                        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0'};}"))
+    gb.configure_column("REYTİNG", width=120, minWidth=110, cellRenderer=_score_circle_renderer,
+                        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0'};}"))
     # GÜNCEL SINIF sıralaması: negatiflerde 0'a en yakın negatiften başlayarak,
     # ardından daha düşük negatifler; sonra 0 ve pozitifler küçükten büyüğe.
     # Örnek: -1, -5, -7, -8, +1, +3, +20
@@ -6639,33 +5861,15 @@ else:
         }
     """)
 
-    # Handikap koşusunda açılış sıralamasını kesin olarak Handikap Reyting belirler.
-    # Önceki AG Grid oturumundan kalan REYTİNG/BİZİM SKOR sıralamasını temizler.
-    # Tek onFirstDataRendered callback'i kullan: önceki kodda seçim callback'i
-    # Handikap sıralama callback'ini eziyordu; bu yüzden puanlar değişse de
-    # satırlar eski program sırasıyla kalıyordu.
-    if handicap_race_active or selected_horse_index is not None:
-        _selected_idx_js = (
-            "null" if selected_horse_index is None else str(int(selected_horse_index))
-        )
-        _handicap_sort_js = "true" if handicap_race_active else "false"
+    # Seçili atın başlangıçta vurgulanması.
+    if selected_horse_index is not None:
         grid_options["onFirstDataRendered"] = JsCode("""
             function(params) {
-                if (%s) {
-                    params.columnApi.applyColumnState({
-                        state: [{ colId: 'HANDİKAP REYTİNG', sort: null }],
-                        defaultState: { sort: null }
-                    });
-                }
-                if (%s !== null) {
-                    params.api.forEachNode(function(node) {
-                        if (node.data && String(node.data._horse_index) === String(%s)) {
-                            node.setSelected(true);
-                        }
-                    });
-                }
+                params.api.forEachNode(function(node) {
+                    if (node.data && String(node.data._horse_index) === String(%d)) node.setSelected(true);
+                });
             }
-        """ % (_handicap_sort_js, _selected_idx_js, _selected_idx_js))
+        """ % int(selected_horse_index))
 
     grid_height = max(150, 42 + len(df_grid) * 44)
     grid_response = AgGrid(
@@ -6936,6 +6140,10 @@ else:
             st.caption("Bu tablo yalnızca BİZİM SKOR motoruna aittir; REYTİNG puanlarını açıklamaz.")
 
 
+    agf_values = [get_horse_agf(h) for h in horses if isinstance(h, dict)]
+    if agf_values and all(v == "-" for v in agf_values):
+        st.caption("AGF: TJK program kaynağında bu koşu için henüz değer yok; '-' gösteriliyor. Değer uydurulmaz.")
+
 
 # ============================================================
 # MODEL DURUMU
@@ -6949,8 +6157,6 @@ st.markdown(
 st.caption(
     "REYTİNG yalnızca beş aktif bileşeni ve hedef yarış tarihinden önceki geçmiş yarışları kullanır; Normalize Derece, Galop/Hazırlık, Tempo ve Ham Hız puana katılmaz. Aynı günkü sonuç hesaba girmez."
 )
-if _is_handicap_race(selected_race):
-    st.caption("HANDİKAP REYTİNG 0–100 puandır. Güncel Form %30 • Aynı Pist/Yakın Mesafe Performansı %30 • Ortak Rakip %20 • Kilo Ayarlı Performans %15 • Sınıf Uyumu %5. Kilo ve HP tek başına başarı puanı sayılmaz. Eksik veri puanlanmaz; kalan ağırlıklar normalize edilir.")
 
 # ============================================================
 # SİSTEM DURUMU
