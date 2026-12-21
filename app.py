@@ -2979,11 +2979,10 @@ def _rating_class_score(
 # Yalnız Handikap koşularında çalışır. BİZİM SKOR, standart REYTİNG
 # ve GÜÇ hesaplarına müdahale etmez.
 _HANDICAP_COMPONENT_WEIGHTS = {
-    "Güncel Form": 0.30,
-    "Ortak Rakip": 0.25,
-    "Sınıf Uyumu": 0.20,
+    "Güncel Form": 0.35,
+    "Ortak Rakip": 0.30,
+    "Sınıf Uyumu": 0.15,
     "Kilo Ayarlı Performans": 0.15,
-    "Kilo Avantajı": 0.05,
     "Pist / Mesafe": 0.05,
 }
 
@@ -3059,6 +3058,32 @@ def _handicap_weight_adjusted_performance(horse: Dict[str, Any], race: Dict[str,
     return sum(v * w for v, w in values) / sum(w for _, w in values)
 
 
+def _handicap_recent_form(horse: Dict[str, Any], target_date: Any) -> float | None:
+    """Son altı gerçek TJK bitirişini, en yeni yarışa en yüksek ağırlığı vererek puanlar."""
+    history = _rating_history_before_target(horse, target_date)
+    history = sorted(
+        history,
+        key=lambda row: _rating_row_date(row) or date.min,
+        reverse=True,
+    )
+    weights = (0.30, 0.22, 0.17, 0.13, 0.10, 0.08)
+    values = []
+    for row in history:
+        place = _rating_place_number(_rating_row_value(row, [
+            "place", "sira", "Sıra", "S", "finishPosition",
+            "finish_position", "rank", "position"
+        ]))
+        if place is None:
+            continue
+        values.append(_rating_finish_points(place))
+        if len(values) == 6:
+            break
+    if not values:
+        return None
+    used = weights[:len(values)]
+    return sum(v * w for v, w in zip(values, used)) / sum(used)
+
+
 def _calculate_handicap_rating(horses: List[Dict[str, Any]], race: Dict[str, Any]) -> List[Dict[str, Any]]:
     if not _is_handicap_race(race):
         return []
@@ -3085,7 +3110,7 @@ def _calculate_handicap_rating(horses: List[Dict[str, Any]], race: Dict[str, Any
             _rating_shared_race_keys(horse, other, target_date)
             for other in horses if isinstance(other, dict) and other is not horse
         )
-        form_score = _rating_all_history_form(horse, target_date)
+        form_score = _handicap_recent_form(horse, target_date)
         distance_rows = [r for r in history if _rating_distance(r) is not None and
                          _rating_surface(_rating_row_value(r, ["surface", "pist", "Pist", "Surface", "trackSurface", "track_surface", "surfaceType", "surface_type", "trackType", "track_type"])) == _rating_surface(target_surface)]
         class_rows = [r for r in history if _rating_class_value(r) is not None]
@@ -3095,7 +3120,6 @@ def _calculate_handicap_rating(horses: List[Dict[str, Any]], race: Dict[str, Any
             "Ortak Rakip": _rating_common_opponent_score(horse, horses, target_date) if shared else None,
             "Sınıf Uyumu": _rating_class_score(horse, race, target_date) if class_rows else None,
             "Kilo Ayarlı Performans": _handicap_weight_adjusted_performance(horse, race),
-            "Kilo Avantajı": _handicap_weight_advantage(horse, horses),
             "Pist / Mesafe": _rating_distance_component(horse, target_distance, target_surface, target_date) if distance_rows else None,
         }
         available = [(name, value, _HANDICAP_COMPONENT_WEIGHTS[name])
@@ -5039,12 +5063,11 @@ else:
             df_grid.assign(_handicap_sort_key=_handicap_sort_values)
             .sort_values("_handicap_sort_key", ascending=False, kind="mergesort", na_position="last")
             .drop(columns=["_handicap_sort_key"])
-            .reset_index(drop=True)
         )
     if handicap_race_active:
-        _display_order = df_grid.index.to_list()
-        _meta = df.loc[_display_order, ["_race_finish", "_horse_index", "_power_score", "_power_rank"]].reset_index(drop=True)
+        _meta = df.loc[df_grid.index, ["_race_finish", "_horse_index", "_power_score", "_power_rank"]].copy()
         df_grid = df_grid.reset_index(drop=True)
+        _meta = _meta.reset_index(drop=True)
         for _meta_col in _meta.columns:
             df_grid[_meta_col] = _meta[_meta_col].values
     else:
@@ -6537,6 +6560,18 @@ else:
         }
     """)
 
+    # Handikap koşusunda açılış sıralamasını kesin olarak Handikap Reyting belirler.
+    # Önceki AG Grid oturumundan kalan REYTİNG/BİZİM SKOR sıralamasını temizler.
+    if handicap_race_active:
+        grid_options["onFirstDataRendered"] = JsCode("""
+            function(params) {
+                params.columnApi.applyColumnState({
+                    state: [{ colId: 'HANDİKAP REYTİNG', sort: 'desc', sortIndex: 0 }],
+                    defaultState: { sort: null }
+                });
+            }
+        """)
+
     # Seçili atın başlangıçta vurgulanması.
     if selected_horse_index is not None:
         grid_options["onFirstDataRendered"] = JsCode("""
@@ -6830,7 +6865,7 @@ st.caption(
     "REYTİNG yalnızca beş aktif bileşeni ve hedef yarış tarihinden önceki geçmiş yarışları kullanır; Normalize Derece, Galop/Hazırlık, Tempo ve Ham Hız puana katılmaz. Aynı günkü sonuç hesaba girmez."
 )
 if _is_handicap_race(selected_race):
-    st.caption("HANDİKAP REYTİNG 0–100 puandır. Güncel Form %30 • Ortak Rakip %25 • Sınıf Uyumu %20 • Kilo Ayarlı Performans %15 • Kilo Avantajı %5 • Pist/Mesafe %5. HP değişimi ayrı puan değildir. Eksik veri puanlanmaz; kalan ağırlıklar normalize edilir.")
+    st.caption("HANDİKAP REYTİNG 0–100 puandır. Son 6 gerçek yarış formu %35 • Ortak Rakip %30 • Sınıf Uyumu %15 • Kilo Ayarlı Performans %15 • Pist/Mesafe %5. Kilo ve HP tek başına başarı puanı sayılmaz. Eksik veri puanlanmaz; kalan ağırlıklar normalize edilir.")
 
 # ============================================================
 # SİSTEM DURUMU
