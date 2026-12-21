@@ -5029,10 +5029,29 @@ else:
     # TJK veri modeli ve sıralama mantığı Python tarafında aynen korunur.
     # _horse_index ve _last_surface seçim/render işlemleri için gizli alandır.
     df_grid = df_display.copy()
-    df_grid["_race_finish"] = df["_race_finish"].values
-    df_grid["_horse_index"] = df["_horse_index"].values
-    df_grid["_power_score"] = df["_power_score"].values
-    df_grid["_power_rank"] = df["_power_rank"].values
+    # Yalnız Handikap koşularında ana tabloyu yeni HANDİKAP REYTİNG puanına göre sırala.
+    # Diğer koşuların mevcut satır sırası ve hesaplaması aynen korunur.
+    if handicap_race_active and "HANDİKAP REYTİNG" in df_grid.columns:
+        _handicap_sort_values = pd.to_numeric(
+            df_grid["HANDİKAP REYTİNG"], errors="coerce"
+        )
+        df_grid = (
+            df_grid.assign(_handicap_sort_key=_handicap_sort_values)
+            .sort_values("_handicap_sort_key", ascending=False, kind="mergesort", na_position="last")
+            .drop(columns=["_handicap_sort_key"])
+            .reset_index(drop=True)
+        )
+    if handicap_race_active:
+        _display_order = df_grid.index.to_list()
+        _meta = df.loc[_display_order, ["_race_finish", "_horse_index", "_power_score", "_power_rank"]].reset_index(drop=True)
+        df_grid = df_grid.reset_index(drop=True)
+        for _meta_col in _meta.columns:
+            df_grid[_meta_col] = _meta[_meta_col].values
+    else:
+        df_grid["_race_finish"] = df["_race_finish"].values
+        df_grid["_horse_index"] = df["_horse_index"].values
+        df_grid["_power_score"] = df["_power_score"].values
+        df_grid["_power_rank"] = df["_power_rank"].values
     df_grid["_last_surface"] = [
         str((((horses[int(hidx)].get("_last_race") or {}).get("surface")) or ((horses[int(hidx)].get("_last_race") or {}).get("pist")) or ""))
         if str(hidx).strip().lstrip("-").isdigit() and 0 <= int(hidx) < len(horses) and isinstance(horses[int(hidx)], dict) else ""
