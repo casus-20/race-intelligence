@@ -2284,6 +2284,17 @@ def _rating_condition_weights(race: Dict[str, Any]) -> Dict[str, float]:
         "A2": (0.21, 0.12, 0.18, 0.21, 0.28),
         "A3": (0.22, 0.13, 0.19, 0.21, 0.25),
     }
+    if group == "S5":
+        # Şartlı 5: benzer koşu şartlarındaki gerçek TJK performansı
+        # ayrıca hesaba katılır; diğer koşu türlerinin ağırlıkları değişmez.
+        return {
+            "Ortak Rakip + Kilo": 0.16,
+            "Kilo Uyumu": 0.10,
+            "Güncel Form": 0.18,
+            "Pist / Mesafe": 0.16,
+            "Sınıf Uyumu": 0.18,
+            "Koşu Şartı Uyumu": 0.22,
+        }
     if group in profiles:
         vals = profiles[group]
     elif group.startswith("H"):
@@ -3257,6 +3268,13 @@ def _calculate_rating_for_race(
             ),
             "Sınıf Uyumu": class_fit,
         }
+        _rating_group = _BIZIM_MODULE.normalize_race_group(get_race_condition(race))
+        if _rating_group == "S5":
+            _condition_fit = calculate_sart_uyumu(horse, race)
+            components["Koşu Şartı Uyumu"] = (
+                _condition_fit.get("score")
+                if _condition_fit.get("sample", 0) > 0 else None
+            )
 
         # Veri varlığını bileşen bazında doğrula. Kaynak veri yoksa 50 puan
         # vermek yerine bileşeni eksik işaretle; veri toplama/enrichment
@@ -4949,6 +4967,11 @@ else:
         _power_hp = _power_num(get_horse_hp(horse))
         _power_agf = _power_num(get_horse_agf(horse))
         _power_class_diff = _power_num(current_class_result.get("difference"))
+        _power_condition_fit = None
+        if _BIZIM_MODULE.normalize_race_group(get_race_condition(selected_race)) == "S5":
+            _condition_result = calculate_sart_uyumu(horse, selected_race)
+            if _condition_result.get("sample", 0) > 0:
+                _power_condition_fit = _power_num(_condition_result.get("score"))
 
         table_rows.append({
             "_horse_index": horse_index,
@@ -4960,6 +4983,7 @@ else:
             "_power_hp": _power_hp,
             "_power_agf": _power_agf,
             "_power_class_diff": _power_class_diff,
+            "_power_condition_fit": _power_condition_fit,
             "_rank": int(r["rank"]) if str(r["rank"]).isdigit() else 999999,
             "No": int(get_horse_number(horse, horse_index + 1)),
             "At İsmi": "\n".join(
@@ -5029,7 +5053,10 @@ else:
         "A2": (0.40, 0.37, 0.15, 0.04, 0.04),
         "A3": (0.42, 0.35, 0.15, 0.04, 0.04),
     }
-    if _power_condition in _power_profiles:
+    if _power_condition == "S5":
+        # Şartlı 5: mevcut performans + REYTİNG + TJK koşu şartı uyumu.
+        _power_weights = (0.34, 0.28, 0.12, 0.16, 0.04, 0.06)
+    elif _power_condition in _power_profiles:
         _power_weights = _power_profiles[_power_condition]
     elif _power_condition.startswith("H"):
         _power_weights = (0.44, 0.34, 0.14, 0.04, 0.04)
@@ -5041,13 +5068,19 @@ else:
         _power_weights = (0.38, 0.38, 0.16, 0.04, 0.04)
     else:
         _power_weights = (0.44, 0.34, 0.14, 0.04, 0.04)
-    _power_specs = (
+    _power_specs = [
         ("_power_bizim", _power_weights[0]),
         ("_power_rating", _power_weights[1]),
         ("_power_class_diff", _power_weights[2]),
-        ("_power_hp", _power_weights[3]),
-        ("_power_agf", _power_weights[4]),
-    )
+    ]
+    if _power_condition == "S5":
+        _power_specs.append(("_power_condition_fit", _power_weights[3]))
+        _power_specs.append(("_power_hp", _power_weights[4]))
+        _power_specs.append(("_power_agf", _power_weights[5]))
+    else:
+        _power_specs.append(("_power_hp", _power_weights[3]))
+        _power_specs.append(("_power_agf", _power_weights[4]))
+    _power_specs = tuple(_power_specs)
 
     def _power_percentiles(rows, field):
         valid = [
