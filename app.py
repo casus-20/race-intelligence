@@ -2288,12 +2288,12 @@ def _rating_condition_weights(race: Dict[str, Any]) -> Dict[str, float]:
         # Şartlı 5: benzer koşu şartlarındaki gerçek TJK performansı
         # ayrıca hesaba katılır; diğer koşu türlerinin ağırlıkları değişmez.
         return {
-            "Ortak Rakip + Kilo": 0.16,
-            "Kilo Uyumu": 0.10,
-            "Güncel Form": 0.18,
-            "Pist / Mesafe": 0.16,
-            "Sınıf Uyumu": 0.18,
-            "Koşu Şartı Uyumu": 0.22,
+            "Ortak Rakip + Kilo": 0.13,
+            "Kilo Uyumu": 0.08,
+            "Güncel Form": 0.20,
+            "Pist / Mesafe": 0.20,
+            "Sınıf Uyumu": 0.14,
+            "Koşu Şartı Uyumu": 0.25,
         }
     if group in profiles:
         vals = profiles[group]
@@ -3270,7 +3270,7 @@ def _calculate_rating_for_race(
         }
         _rating_group = _BIZIM_MODULE.normalize_race_group(get_race_condition(race))
         if _rating_group == "S5":
-            _condition_fit = calculate_sart_uyumu(horse, race)
+            _condition_fit = calculate_sart_uyumu(horse, race, target_date)
             components["Koşu Şartı Uyumu"] = (
                 _condition_fit.get("score")
                 if _condition_fit.get("sample", 0) > 0 else None
@@ -3597,6 +3597,10 @@ def _su_parse_today(race: Dict[str, Any]) -> Dict[str, Any]:
         "surface": surface,
         "distance": distance,
         "age_min": min(ages) if ages else None,
+        "target_date": _rating_parse_date(
+            race.get("date") or race.get("tarih") or race.get("raceDate")
+            or race.get("race_date") or meta.get("date") or meta.get("raceDate")
+        ),
     }
 
 
@@ -3607,6 +3611,14 @@ def _su_history_row_match(
 ) -> float | None:
 
     if not isinstance(row, dict):
+        return None
+
+    # Hedef koşu günü ve sonrasındaki kayıtlar analize kesinlikle giremez.
+    target_date = today.get("target_date")
+    row_date = _rating_row_date(row)
+    if target_date is not None and (row_date is None or row_date >= target_date):
+        return None
+    if target_date is None and row_date is None:
         return None
 
     # TJK geçmiş kaydındaki alan adlarını kullan.
@@ -3718,24 +3730,28 @@ def _su_history_row_match(
     # Eksik değerler 50 ile nötr kalır.
     # Pist + ırk eşleşmesi yukarıda filtrelenir.
     return (
-        scores["race_type"] * 0.30
-        + scores["class"] * 0.30
-        + scores["distance"] * 0.20
-        + scores["weight"] * 0.05
+        scores["race_type"] * 0.20
+        + scores["class"] * 0.10
+        + scores["distance"] * 0.25
+        + scores["weight"] * 0.10
         + scores["hp"] * 0.05
-        + scores["finish"] * 0.10
+        + scores["finish"] * 0.30
     )
 
 
 def calculate_sart_uyumu(
     horse: Dict[str, Any],
     race: Dict[str, Any],
+    target_date: Any = None,
 ) -> Dict[str, Any]:
 
     today = _su_parse_today(race)
+    if target_date is not None:
+        today["target_date"] = _rating_parse_date(target_date)
 
-    history = horse.get("_history", [])
-
+    # Standart REYTİNG ile aynı tarih filtresi: yalnız hedef tarihten önceki
+    # gerçek yarışlar. Hedef günün sonucu ve gelecekteki kayıtlar dışarıda.
+    history = _rating_history_before_target(horse, target_date or today.get("target_date"))
     if not isinstance(history, list):
         history = []
 
@@ -4969,7 +4985,7 @@ else:
         _power_class_diff = _power_num(current_class_result.get("difference"))
         _power_condition_fit = None
         if _BIZIM_MODULE.normalize_race_group(get_race_condition(selected_race)) == "S5":
-            _condition_result = calculate_sart_uyumu(horse, selected_race)
+            _condition_result = calculate_sart_uyumu(horse, selected_race, selected_date)
             if _condition_result.get("sample", 0) > 0:
                 _power_condition_fit = _power_num(_condition_result.get("score"))
 
@@ -5055,7 +5071,9 @@ else:
     }
     if _power_condition == "S5":
         # Şartlı 5: mevcut performans + REYTİNG + TJK koşu şartı uyumu.
-        _power_weights = (0.34, 0.28, 0.12, 0.16, 0.04, 0.06)
+        # Şartlı 5: geçmiş şart uyumu ve gerçek son form ana belirleyicidir.
+        # AGF/HP yardımcıdır; tek başına yüksek güç puanı üretemez.
+        _power_weights = (0.25, 0.25, 0.08, 0.35, 0.04, 0.03)
     elif _power_condition in _power_profiles:
         _power_weights = _power_profiles[_power_condition]
     elif _power_condition.startswith("H"):
