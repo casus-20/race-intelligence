@@ -2973,6 +2973,154 @@ def _rating_class_score(
     similarity = max(0.0, 100.0 - abs(hist - target))
     return max(0.0, min(100.0, 0.55*similarity + 0.45*hist))
 
+# ============================================================
+# HANDİKAP REYTİNG MOTORU — MEVCUT MOTORLARDAN BAĞIMSIZ
+# ============================================================
+# Yalnız Handikap koşularında çalışır. BİZİM SKOR, standart REYTİNG
+# ve GÜÇ hesaplarına müdahale etmez.
+_HANDICAP_COMPONENT_WEIGHTS = {
+    "Kilo Avantajı": 0.25,
+    "HP ve HP Değişimi": 0.15,
+    "Kilo Ayarlı Performans": 0.20,
+    "Ortak Rakip": 0.15,
+    "Güncel Form": 0.10,
+    "Pist / Mesafe": 0.10,
+    "Sınıf Uyumu": 0.05,
+}
+
+
+def _is_handicap_race(race: Dict[str, Any]) -> bool:
+    """Yalnız gerçek Handikap koşularını seç; H harfini başka kodlarla karıştırma."""
+    condition = str(get_race_condition(race) or "")
+    normalized = (condition.lower().replace("ı", "i").replace("ş", "s")
+                  .replace("ğ", "g").replace("ü", "u").replace("ö", "o").replace("ç", "c"))
+    return bool(re.search(r"\bhandikap\s*\d+\b", normalized) or
+                re.search(r"\bh\s*\d{1,2}\b", normalized))
+
+
+def _handicap_hp_value(value: Any) -> float | None:
+    return _rating_weight_value(value)
+
+
+def _handicap_hp_change(horse: Dict[str, Any], target_date: Any) -> float | None:
+    current_hp = _handicap_hp_value(get_horse_hp(horse))
+    history = _rating_history_before_target(horse, target_date)
+    if current_hp is None or not history:
+        return None
+    previous_hp = None
+    for row in history:
+        previous_hp = _handicap_hp_value(_rating_row_value(row, [
+            "hp", "HP", "handicap", "handicapRating", "handicap_rating", "rating"
+        ]))
+        if previous_hp is not None:
+            break
+    return None if previous_hp is None else current_hp - previous_hp
+
+
+def _handicap_field_percentile(value: float, values: List[float], higher_is_better: bool = True) -> float | None:
+    clean = [float(x) for x in values if x is not None and math.isfinite(float(x))]
+    if value is None or not clean:
+        return None
+    if len(clean) == 1:
+        return 50.0
+    better = sum(1 for x in clean if (x < value if not higher_is_better else x > value))
+    equal = sum(1 for x in clean if abs(x - value) < 1e-9)
+    return 100.0 * (better + 0.5 * equal) / len(clean)
+
+
+def _handicap_weight_advantage(horse: Dict[str, Any], horses: List[Dict[str, Any]]) -> float | None:
+    own = _rating_target_weight(horse)
+    weights = [_rating_target_weight(h) for h in horses if isinstance(h, dict)]
+    weights = [x for x in weights if x is not None]
+    if own is None or not weights:
+        return None
+    return _handicap_field_percentile(own, weights, higher_is_better=False)
+
+
+def _handicap_weight_adjusted_performance(horse: Dict[str, Any], race: Dict[str, Any]) -> float | None:
+    target_date = race.get("date")
+    today_weight = _rating_target_weight(horse)
+    if today_weight is None:
+        return None
+    values = []
+    for row in _rating_history_before_target(horse, target_date):
+        place = _rating_place_number(_rating_row_value(row, [
+            "place", "sira", "Sıra", "S", "finishPosition", "finish_position", "rank", "position"
+        ]))
+        past_weight = _rating_row_weight(row)
+        if place is None or past_weight is None:
+            continue
+        # Geçmişte taşınan kilo bugünkünden yüksekse bugünkü kilo lehine farktır.
+        # 4 puan/kg, 0-100 aralığında sınırlanan başlangıç katsayısıdır.
+        score = _rating_finish_points(place) + (past_weight - today_weight) * 4.0
+        score = max(0.0, min(100.0, score))
+        values.append((score, _rating_recency_factor(row, target_date)))
+    if not values:
+        return None
+    return sum(v * w for v, w in values) / sum(w for _, w in values)
+
+
+def _calculate_handicap_rating(horses: List[Dict[str, Any]], race: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if not _is_handicap_race(race):
+        return []
+    target_date = race.get("date")
+    target_distance = _number(race.get("distance"))
+    target_surface = display_value(race.get("surface"), "")
+    current_hp_values = [_handicap_hp_value(get_horse_hp(h)) for h in horses if isinstance(h, dict)]
+    results = []
+    for idx, horse in enumerate(horses):
+        if not isinstance(horse, dict):
+            continue
+        history = _rating_history_before_target(horse, target_date)
+        if not history:
+            continue
+
+        hp = _handicap_hp_value(get_horse_hp(horse))
+        hp_change = _handicap_hp_change(horse, target_date)
+        hp_relative = _handicap_field_percentile(hp, current_hp_values, True) if hp is not None else None
+        hp_change_score = (max(0.0, min(100.0, 50.0 + hp_change * 4.0)) if hp_change is not None else None)
+        hp_parts = [x for x in (hp_relative, hp_change_score) if x is not None]
+        hp_score = sum(hp_parts) / len(hp_parts) if hp_parts else None
+
+        shared = any(
+            _rating_shared_race_keys(horse, other, target_date)
+            for other in horses if isinstance(other, dict) and other is not horse
+        )
+        form_score = _rating_all_history_form(horse, target_date)
+        distance_rows = [r for r in history if _rating_distance(r) is not None and
+                         _rating_surface(_rating_row_value(r, ["surface", "pist", "Pist", "Surface", "trackSurface", "track_surface", "surfaceType", "surface_type", "trackType", "track_type"])) == _rating_surface(target_surface)]
+        class_rows = [r for r in history if _rating_class_value(r) is not None]
+
+        components = {
+            "Kilo Avantajı": _handicap_weight_advantage(horse, horses),
+            "HP ve HP Değişimi": hp_score,
+            "Kilo Ayarlı Performans": _handicap_weight_adjusted_performance(horse, race),
+            "Ortak Rakip": _rating_common_opponent_score(horse, horses, target_date) if shared else None,
+            "Güncel Form": form_score,
+            "Pist / Mesafe": _rating_distance_component(horse, target_distance, target_surface, target_date) if distance_rows else None,
+            "Sınıf Uyumu": _rating_class_score(horse, race, target_date) if class_rows else None,
+        }
+        available = [(name, value, _HANDICAP_COMPONENT_WEIGHTS[name])
+                     for name, value in components.items()
+                     if value is not None and math.isfinite(float(value))]
+        if not available:
+            continue
+        total_weight = sum(weight for _, _, weight in available)
+        score = sum(float(value) * weight for _, value, weight in available) / total_weight
+        results.append({
+            "horse_index": idx,
+            "score": round(max(0.0, min(100.0, score)), 2),
+            "components": components,
+            "available_components": len(available),
+            "available_weight_pct": round(total_weight * 100.0, 1),
+            "missing_components": [name for name, value in components.items() if value is None],
+        })
+    results.sort(key=lambda item: (-item["score"], item["horse_index"]))
+    for rank, item in enumerate(results, 1):
+        item["rank"] = rank
+    return results
+
+
 def _calculate_rating_for_race(
     horses: List[Dict[str, Any]],
     race: Dict[str, Any],
@@ -4527,6 +4675,33 @@ else:
     rating_results = calculate_rating_cached(_ranking_input, selected_race, _analysis_cache_buster)
     rating_by_index = {item["horse_index"]: item for item in rating_results}
 
+    # Handikap reytingi yalnız Handikap koşularında ayrı motor olarak hesaplanır.
+    handicap_race_active = _is_handicap_race(selected_race)
+    handicap_results = _calculate_handicap_rating(_ranking_input, selected_race) if handicap_race_active else []
+    handicap_by_index = {item["horse_index"]: item for item in handicap_results}
+
+    if handicap_race_active:
+        with st.expander("🏇 HANDİKAP REYTİNG BİLEŞEN TEŞHİSİ", expanded=False):
+            _handicap_debug_rows = []
+            for _hi, _hh in enumerate(_ranking_input):
+                if not isinstance(_hh, dict):
+                    continue
+                _hr = handicap_by_index.get(_hi, {})
+                _hc = _hr.get("components", {})
+                _handicap_debug_rows.append({
+                    "At No": get_horse_number(_hh, _hi + 1),
+                    "At": get_horse_name(_hh),
+                    "HANDİKAP REYTİNG": _hr.get("score", "HESAPLANMADI"),
+                    **{key: _hc.get(key) for key in _HANDICAP_COMPONENT_WEIGHTS},
+                    "Kullanılan bileşen": _hr.get("available_components", 0),
+                    "Kullanılan ağırlık %": _hr.get("available_weight_pct", 0),
+                    "Eksik bileşenler": ", ".join(_hr.get("missing_components", [])) or "Yok",
+                })
+            if _handicap_debug_rows:
+                st.dataframe(pd.DataFrame(_handicap_debug_rows), use_container_width=True, hide_index=True)
+            else:
+                st.info("Hedef tarihten önce puanlanabilir geçmiş yarış kaydı bulunamadı.")
+
     # REYTİNG TEŞHİS TABLOSU: kullanıcı tıklayınca açılır; başlangıçta kapalıdır.
     # Yalnızca görüntüleme amaçlıdır; REYTİNG hesabını veya sıralamayı değiştirmez.
     with st.expander("🔎 REYTİNG BİLEŞEN TEŞHİSİ — ara puanlar ve eksik veriler", expanded=False):
@@ -4698,6 +4873,10 @@ else:
                 if r.get("score") is not None else "—"
             ),
             "REYTİNG": rating_score,
+            "HANDİKAP REYTİNG": (
+                handicap_by_index.get(horse_index, {}).get("score", "—")
+                if handicap_race_active else None
+            ),
             "GÜNCEL SINIF": current_class,
             "SON GALOP": workout_display(horse),
             "SON KOŞU": last_race_display(horse),
@@ -4818,7 +4997,8 @@ else:
     display_columns = [
         "No", "At İsmi", "Yaş", "Orijin (Baba-Anne)", "Kilo", "Jokey",
         "Sahip / Antrenör", "St", "HP", "Son 6 Y.", "KGS", "s20", "EİD", "Gny",
-        "AGF", "GÜÇ", "BİZİM SKOR", "REYTİNG", "GÜNCEL SINIF",
+        "AGF", "GÜÇ", "BİZİM SKOR", "REYTİNG",
+        *(["HANDİKAP REYTİNG"] if handicap_race_active else []), "GÜNCEL SINIF",
         "SON GALOP", "SON KOŞU", "BU YIL KAZANÇ", "TOPLAM KAZANÇ",
     ]
     df = pd.DataFrame(table_rows)
@@ -6546,6 +6726,8 @@ st.markdown(
 st.caption(
     "REYTİNG yalnızca beş aktif bileşeni ve hedef yarış tarihinden önceki geçmiş yarışları kullanır; Normalize Derece, Galop/Hazırlık, Tempo ve Ham Hız puana katılmaz. Aynı günkü sonuç hesaba girmez."
 )
+if _is_handicap_race(selected_race):
+    st.caption("HANDİKAP REYTİNG: Kilo Avantajı %25 • HP ve HP Değişimi %15 • Kilo Ayarlı Performans %20 • Ortak Rakip %15 • Güncel Form %10 • Pist/Mesafe %10 • Sınıf Uyumu %5. Eksik veri puanlanmaz; kalan ağırlıklar normalize edilir.")
 
 # ============================================================
 # SİSTEM DURUMU
