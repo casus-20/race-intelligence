@@ -2979,11 +2979,11 @@ def _rating_class_score(
 # Yalnız Handikap koşularında çalışır. BİZİM SKOR, standart REYTİNG
 # ve GÜÇ hesaplarına müdahale etmez.
 _HANDICAP_COMPONENT_WEIGHTS = {
-    "Güncel Form": 0.35,
-    "Ortak Rakip": 0.30,
-    "Sınıf Uyumu": 0.15,
+    "Güncel Form": 0.30,
+    "Pist / Mesafe Performansı": 0.30,
+    "Ortak Rakip": 0.20,
     "Kilo Ayarlı Performans": 0.15,
-    "Pist / Mesafe": 0.05,
+    "Sınıf Uyumu": 0.05,
 }
 
 
