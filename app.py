@@ -2979,13 +2979,12 @@ def _rating_class_score(
 # Yalnız Handikap koşularında çalışır. BİZİM SKOR, standart REYTİNG
 # ve GÜÇ hesaplarına müdahale etmez.
 _HANDICAP_COMPONENT_WEIGHTS = {
-    "Kilo Avantajı": 0.25,
-    "HP ve HP Değişimi": 0.15,
-    "Kilo Ayarlı Performans": 0.20,
-    "Ortak Rakip": 0.15,
-    "Güncel Form": 0.10,
-    "Pist / Mesafe": 0.10,
-    "Sınıf Uyumu": 0.05,
+    "Güncel Form": 0.30,
+    "Ortak Rakip": 0.25,
+    "Sınıf Uyumu": 0.20,
+    "Kilo Ayarlı Performans": 0.15,
+    "Kilo Avantajı": 0.05,
+    "Pist / Mesafe": 0.05,
 }
 
 
@@ -3092,13 +3091,12 @@ def _calculate_handicap_rating(horses: List[Dict[str, Any]], race: Dict[str, Any
         class_rows = [r for r in history if _rating_class_value(r) is not None]
 
         components = {
-            "Kilo Avantajı": _handicap_weight_advantage(horse, horses),
-            "HP ve HP Değişimi": hp_score,
-            "Kilo Ayarlı Performans": _handicap_weight_adjusted_performance(horse, race),
-            "Ortak Rakip": _rating_common_opponent_score(horse, horses, target_date) if shared else None,
             "Güncel Form": form_score,
-            "Pist / Mesafe": _rating_distance_component(horse, target_distance, target_surface, target_date) if distance_rows else None,
+            "Ortak Rakip": _rating_common_opponent_score(horse, horses, target_date) if shared else None,
             "Sınıf Uyumu": _rating_class_score(horse, race, target_date) if class_rows else None,
+            "Kilo Ayarlı Performans": _handicap_weight_adjusted_performance(horse, race),
+            "Kilo Avantajı": _handicap_weight_advantage(horse, horses),
+            "Pist / Mesafe": _rating_distance_component(horse, target_distance, target_surface, target_date) if distance_rows else None,
         }
         available = [(name, value, _HANDICAP_COMPONENT_WEIGHTS[name])
                      for name, value in components.items()
@@ -4704,7 +4702,6 @@ else:
                     "At": st.column_config.TextColumn("At", width="medium"),
                     "HANDİKAP REYTİNG": st.column_config.NumberColumn("HANDİKAP REYTİNG", format="%.2f", width="medium"),
                     "Kilo Avantajı": st.column_config.NumberColumn("Kilo Avantajı", format="%.1f", width="small"),
-                    "HP ve HP Değişimi": st.column_config.NumberColumn("HP / HP Değişimi", format="%.1f", width="small"),
                     "Kilo Ayarlı Performans": st.column_config.NumberColumn("Kilo Ayarlı Performans", format="%.1f", width="medium"),
                     "Ortak Rakip": st.column_config.NumberColumn("Ortak Rakip", format="%.1f", width="small"),
                     "Güncel Form": st.column_config.NumberColumn("Güncel Form", format="%.1f", width="small"),
@@ -6438,8 +6435,8 @@ else:
     """)
     if handicap_race_active:
         gb.configure_column(
-            "HANDİKAP REYTİNG", header_name="HANDİKAP REYTİNG",
-            width=142, minWidth=142, maxWidth=142, resizable=False,
+            "HANDİKAP REYTİNG", header_name="HANDİKAP",
+            width=100, minWidth=100, maxWidth=100, resizable=False,
             sortable=True, filter="agNumberColumnFilter",
             cellRenderer=_handicap_rating_renderer,
             cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 3px',overflow:'hidden'};}")
@@ -6814,7 +6811,7 @@ st.caption(
     "REYTİNG yalnızca beş aktif bileşeni ve hedef yarış tarihinden önceki geçmiş yarışları kullanır; Normalize Derece, Galop/Hazırlık, Tempo ve Ham Hız puana katılmaz. Aynı günkü sonuç hesaba girmez."
 )
 if _is_handicap_race(selected_race):
-    st.caption("HANDİKAP REYTİNG 0–100 puandır. Kilo Avantajı %25 • HP ve HP Değişimi %15 • Kilo Ayarlı Performans %20 • Ortak Rakip %15 • Güncel Form %10 • Pist/Mesafe %10 • Sınıf Uyumu %5. Eksik veri puanlanmaz; kalan ağırlıklar normalize edilir.")
+    st.caption("HANDİKAP REYTİNG 0–100 puandır. Güncel Form %30 • Ortak Rakip %25 • Sınıf Uyumu %20 • Kilo Ayarlı Performans %15 • Kilo Avantajı %5 • Pist/Mesafe %5. HP değişimi ayrı puan değildir. Eksik veri puanlanmaz; kalan ağırlıklar normalize edilir.")
 
 # ============================================================
 # SİSTEM DURUMU
