@@ -3373,6 +3373,25 @@ def _su_text(value: Any) -> str:
     )
 
 
+def _su_surface(value: Any) -> str:
+    """TJK pist varyasyonlarını ana pist türüne indirger.
+
+    K:Normal/K:Nemli/K:Islak -> KUM; Ç:Normal -> CIM;
+    S:Normal -> SENTETIK. Pist türleri birbirine karıştırılmaz.
+    """
+    text = _su_text(value).strip()
+    if not text:
+        return ""
+    compact = re.sub(r"\s+", " ", text)
+    if compact.startswith(("K:", "K-")) or compact in {"K", "KUM", "DIRT", "SAND"} or "KUM" in compact:
+        return "KUM"
+    if compact.startswith(("C:", "C-", "Ç:", "Ç-")) or compact in {"CIM", "GRASS", "TURF"} or any(x in compact for x in ("CIM", "GRASS", "TURF")):
+        return "CIM"
+    if compact.startswith(("S:", "S-")) or compact in {"S", "SENTETIK", "SYNTHETIC", "POLYTRACK", "FIBER"} or any(x in compact for x in ("SENTETIK", "SYNTHETIC", "POLYTRACK", "FIBER")):
+        return "SENTETIK"
+    return ""
+
+
 def _su_number(value: Any) -> float | None:
     if value is None:
         return None
@@ -3562,8 +3581,9 @@ def _su_parse_today(race: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     surface = (
-        race.get("surface")
-        or meta.get("surface")
+        race.get("surface") or race.get("pist") or race.get("Pist")
+        or race.get("surfaceType") or race.get("surface_type")
+        or meta.get("surface") or meta.get("pist") or meta.get("surfaceType")
         or ""
     )
 
@@ -3655,16 +3675,24 @@ def _su_history_row_match(
             return None
 
     past_surface = (
-        row.get("surface")
-        or row.get("pist")
-        or ""
+        row.get("surface") or row.get("pist") or row.get("Pist")
+        or row.get("Surface") or row.get("trackSurface") or row.get("track_surface")
+        or row.get("surfaceType") or row.get("surface_type")
+        or row.get("trackType") or row.get("track_type")
+        or row.get("zemin") or row.get("Zemin") or row.get("pistTuru")
+        or row.get("pist_turu") or row.get("surfaceName") or row.get("surface_name")
+        or row.get("pistAdi") or row.get("pist_adi") or ""
     )
 
-    today_surface = _su_text(today["surface"])
+    past_surface_norm = _su_surface(past_surface)
+    today_surface_norm = _su_surface(today["surface"])
 
-    # Aynı pist şartı zorunlu.
-    if past_surface and today_surface:
-        if _su_text(past_surface) != today_surface:
+    # Pist türü biliniyorsa birebir ana tür eşleşmesi zorunludur.
+    # Örn. K:Normal ile Kum aynı; Kum ile Çim/Sentetik farklıdır.
+    # Hedef pist belli olduğu halde geçmiş pist okunamıyorsa o kayıt
+    # şart uyumu puanına alınmaz; yanlış pistten puan taşınmaz.
+    if today_surface_norm:
+        if not past_surface_norm or past_surface_norm != today_surface_norm:
             return None
 
     past_distance = (
@@ -3788,9 +3816,12 @@ def calculate_sart_uyumu(
                 or ""
             ),
             "surface": (
-                row.get("surface")
-                or row.get("pist")
-                or ""
+                _su_surface(
+                    row.get("surface") or row.get("pist") or row.get("Pist")
+                    or row.get("Surface") or row.get("trackSurface") or row.get("track_surface")
+                    or row.get("surfaceType") or row.get("surface_type")
+                    or row.get("trackType") or row.get("track_type") or ""
+                )
             ),
             "weight": (
                 row.get("weight")
@@ -4986,8 +5017,12 @@ else:
         _power_condition_fit = None
         if _BIZIM_MODULE.normalize_race_group(get_race_condition(selected_race)) == "S5":
             _condition_result = calculate_sart_uyumu(horse, selected_race, selected_date)
-            if _condition_result.get("sample", 0) > 0:
-                _power_condition_fit = _power_num(_condition_result.get("score"))
+            # Şartlı 5'te bu bileşen sabit ağırlıktadır. Geçmiş eşleşme yoksa
+            # 50 nötr değer kullanılır; bileşeni çıkartıp diğer puanları
+            # yeniden ölçeklemek BİZİM SKOR/REYTİNG'i farkında olmadan şişiriyordu.
+            _power_condition_fit = _power_num(_condition_result.get("score"))
+            if _power_condition_fit is None:
+                _power_condition_fit = 50.0
 
         table_rows.append({
             "_horse_index": horse_index,
@@ -5046,8 +5081,8 @@ else:
         })
 
     # GÜÇ — ölçekten bağımsız yüzdelik sıra birleştirmesi.
-    # Yüksek değer daha iyi kabul edilir. Eksik gösterge için puan uydurulmaz;
-    # mevcut göstergelerin ağırlıkları kendi aralarında normalize edilir.
+    # Şartlı 5 koşu uyumu 0-100 ham bileşen puanıdır ve sabit ağırlıkla katılır.
+    # Veri yoksa 50 nötr kullanılır; böylece diğer bileşenlerin ağırlığı şişmez.
     # GÜÇ ağırlıkları koşu şartına göre dinamik seçilir. REYTİNG ve
     # GÜNCEL SINIF açık girdidir; HP/AGF yardımcı ve düşük ağırlıktadır.
     _power_condition = _BIZIM_MODULE.normalize_race_group(get_race_condition(selected_race))
@@ -5127,17 +5162,34 @@ else:
     _power_percentile_maps = {
         field: _power_percentiles(table_rows, field)
         for field, _weight in _power_specs
+        if field != "_power_condition_fit"
     }
 
     for _idx, _row in enumerate(table_rows):
         _weighted_total = 0.0
         _available_weight = 0.0
         for _field, _weight in _power_specs:
-            _percentile = _power_percentile_maps.get(_field, {}).get(_idx)
-            if _percentile is None:
-                continue
-            _weighted_total += _percentile * _weight
-            _available_weight += _weight
+            if _field == "_power_condition_fit":
+                # Koşu şartı uyumu ham 0-100 puandır; yüzdeliğe çevrilmez.
+                _percentile = _power_num(_row.get(_field))
+            else:
+                _percentile = _power_percentile_maps.get(_field, {}).get(_idx)
+
+            if _power_condition == "S5":
+                # Şartlı 5'te ağırlıklar her at için sabittir.
+                # Eksik bileşen 50 nötr kabul edilir; mevcut bileşenlerin
+                # ağırlığını büyütüp sıralamayı yapay biçimde değiştirmez.
+                if _percentile is None:
+                    _percentile = 50.0
+                _weighted_total += _percentile * _weight
+                _available_weight += _weight
+            else:
+                # Diğer koşu türlerinin mevcut hesaplama davranışı korunur.
+                if _percentile is None:
+                    continue
+                _weighted_total += _percentile * _weight
+                _available_weight += _weight
+
         if _available_weight > 0:
             _percentile_total = _weighted_total / _available_weight
             _row["_power_score"] = round(45.0 + 55.0 * _percentile_total / 100.0, 1)
