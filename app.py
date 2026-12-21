@@ -5121,11 +5121,13 @@ else:
         "SON GALOP", "SON KOŞU", "BU YIL KAZANÇ", "TOPLAM KAZANÇ",
     ]
     if handicap_race_active:
-        # Sıralamayı AG Grid callback'ine bırakma; tablo verisini sunucu tarafında sırala.
+        # Handikap koşusunda varsayılan sıralama HANDİKAP REYTİNG değil,
+        # GÜÇ puanıdır. En yüksek GÜÇ puanı ilk satırda görünür.
         table_rows.sort(
             key=lambda row: (
-                _number(row.get("HANDİKAP REYTİNG")) is None,
-                -(_number(row.get("HANDİKAP REYTİNG")) or 0.0),
+                row.get("_power_score") is None,
+                -(float(row.get("_power_score") or 0.0)),
+                int(row.get("_horse_index", 999999)),
             )
         )
     df = pd.DataFrame(table_rows)
@@ -5139,17 +5141,8 @@ else:
     # TJK veri modeli ve sıralama mantığı Python tarafında aynen korunur.
     # _horse_index ve _last_surface seçim/render işlemleri için gizli alandır.
     df_grid = df_display.copy()
-    # Yalnız Handikap koşularında ana tabloyu yeni HANDİKAP REYTİNG puanına göre sırala.
-    # Diğer koşuların mevcut satır sırası ve hesaplaması aynen korunur.
-    if handicap_race_active and "HANDİKAP REYTİNG" in df_grid.columns:
-        _handicap_sort_values = pd.to_numeric(
-            df_grid["HANDİKAP REYTİNG"], errors="coerce"
-        )
-        df_grid = (
-            df_grid.assign(_handicap_sort_key=_handicap_sort_values)
-            .sort_values("_handicap_sort_key", ascending=False, kind="mergesort", na_position="last")
-            .drop(columns=["_handicap_sort_key"])
-        )
+    # Handikap koşusunda GÜÇ sırası Python tarafında kuruldu; burada
+    # HANDİKAP REYTİNG'e göre ikinci kez sıralama yapılmaz.
     if handicap_race_active:
         _meta = df.loc[df_grid.index, ["_race_finish", "_horse_index", "_power_score", "_power_rank"]].copy()
         df_grid = df_grid.reset_index(drop=True)
