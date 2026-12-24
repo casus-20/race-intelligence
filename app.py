@@ -1302,10 +1302,14 @@ def calculate_projected_race_time(
         # sıfır/tahmini katsayı üretmeyiz; sonuç hesaplanamaz.
         source_city_factor = destination_factors.get(last_city)
         target_city_factor = destination_factors.get(today_city)
-        if source_city_factor is None or target_city_factor is None:
-            return "—"
 
-        city_delta_per_100 = target_city_factor - source_city_factor
+        # Zemin dönüşüm katsayısı tek başına da hesaplanabilir. Şehir farkı
+        # yalnızca her iki şehir de kullanıcının verdiği ilgili tabloda varsa
+        # eklenir. Tabloda olmayan şehre 0.00 veya başka bir değer atanmaz.
+        city_delta_per_100 = 0.0
+        if source_city_factor is not None and target_city_factor is not None:
+            city_delta_per_100 = target_city_factor - source_city_factor
+
         transition_delta_per_100 = surface_transition_per_100 + city_delta_per_100
         track_adjustment = transition_delta_per_100 * (today_distance / 100.0)
         projected += track_adjustment
@@ -1316,14 +1320,21 @@ def calculate_projected_race_time(
         synth_city = last_city if last_surface == "synthetic" else today_city
         dirt_factor = _TRACK_FACTORS["dirt"].get(dirt_city)
         synth_factor = _TRACK_FACTORS["synthetic"].get(synth_city)
-        if dirt_factor is None or synth_factor is None:
-            return "—"
         dirt_to_synth = -0.125
+
+        # Temel kum-sentetik dönüşümü kullanıcının verdiği 0.125 sn/100 m
+        # ortalamasıdır. Şehir farkı yalnızca iki şehir de kendi tablolarında
+        # mevcutsa eklenir; eksik şehir için katsayı uydurulmaz.
         if last_surface == "dirt":
-            delta_per_100 = (synth_factor + dirt_to_synth) - dirt_factor
+            delta_per_100 = dirt_to_synth
+            if dirt_factor is not None and synth_factor is not None:
+                delta_per_100 += synth_factor - dirt_factor
         else:
-            delta_per_100 = dirt_factor - (synth_factor + dirt_to_synth)
-        projected += delta_per_100 * (today_distance / 100.0)
+            delta_per_100 = -dirt_to_synth
+            if dirt_factor is not None and synth_factor is not None:
+                delta_per_100 += dirt_factor - synth_factor
+        track_adjustment = delta_per_100 * (today_distance / 100.0)
+        projected += track_adjustment
     else:
         return "—"
 
@@ -5513,7 +5524,7 @@ else:
             span.style.whiteSpace = 'nowrap';
             span.style.textOverflow = 'clip';
             span.style.textAlign = 'left';
-            span.style.color = '#138a36';
+            span.style.color = '#1677d2';
             span.style.fontWeight = '900';
             span.style.fontSize = '13px';
             this.eGui = span;
@@ -6055,6 +6066,14 @@ else:
         getGui() { return this.eGui; }
     }
     """)
+
+    # AGF sütununun eski mavi görünümünü koru; renderer tanımlıydı ancak
+    # ana tablo sütununa bağlanmadığı için varsayılan gri metin görünüyordu.
+    gb.configure_column(
+        "AGF", width=65, minWidth=60, maxWidth=70, resizable=False,
+        cellRenderer=agf_renderer,
+        cellStyle=JsCode("function(params){return {textAlign:'left',padding:'1px 3px'};}"),
+    )
 
     gb.configure_column("KOŞU SÜRESİ", width=112, minWidth=105, maxWidth=120, resizable=False,
                         cellRenderer=_score_circle_renderer,
