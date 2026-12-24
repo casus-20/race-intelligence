@@ -1192,11 +1192,18 @@ _TRACK_FACTORS = {
     },
 }
 
+def _race_normalize_text(value: Any) -> str:
+    """Türkçe karakterleri ve Unicode birleşik noktaları güvenli normalize et."""
+    import unicodedata
+    text = str(value or "").strip().replace("İ", "I").replace("ı", "i")
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return text.casefold()
+
+
 def _track_city_key(value: Any) -> str:
     value = _race_unwrap_value(value, ("value", "val", "text", "display", "name", "label", "city", "cityName", "hippodrome", "venue"))
-    text = str(value or "").strip().lower()
-    text = (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
-                .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
+    text = _race_normalize_text(value)
     aliases = {
         "75 yil": "ankara", "ankara 75 yil": "ankara",
         "yesiloba": "adana", "adana yesiloba": "adana",
@@ -1204,7 +1211,7 @@ def _track_city_key(value: Any) -> str:
         "veliefendi": "istanbul", "istanbul veliefendi": "istanbul",
         "osmangazi": "bursa", "bursa osmangazi": "bursa",
         "kartepe": "kocaeli", "kocaeli kartepe": "kocaeli",
-        "dosemealtı": "antalya", "dosemealti": "antalya",
+        "dosemealti": "antalya",
     }
     for alias, city in aliases.items():
         if alias in text:
@@ -1215,12 +1222,14 @@ def _track_city_key(value: Any) -> str:
             return city
     return ""
 
+
 def _race_surface_kind(*values: Any) -> str:
-    """TJK geçmiş/program pist adlarını ve tek harfli pist kodlarını çözer."""
-    raw_values = [str(_race_unwrap_value(v, ("value", "val", "text", "display", "name", "label", "code", "surface", "trackType")) or "").strip() for v in values if v not in (None, "")]
-    text = " ".join(raw_values).lower()
-    text = (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
-                .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
+    """TJK pist adlarını ve K:Normal / Ç:Normal / S:Normal kodlarını çözer."""
+    raw_values = [
+        str(_race_unwrap_value(v, ("value", "val", "text", "display", "name", "label", "code", "surface", "trackType")) or "").strip()
+        for v in values if v not in (None, "")
+    ]
+    text = " ".join(_race_normalize_text(v) for v in raw_values)
     if any(x in text for x in ("sentetik", "polytrack", "tapeta", "synthetic")):
         return "synthetic"
     if any(x in text for x in ("cim", "turf")):
@@ -1228,16 +1237,21 @@ def _race_surface_kind(*values: Any) -> str:
     if any(x in text for x in ("kum", "dirt")):
         return "dirt"
 
-    # TJK bazı program/geçmiş tablolarında pist türünü yalnızca C/K/S
-    # koduyla verir. Önceki sürüm bu kodları tanımadığı için tüm zorunlu
-    # alanlar dolu olsa bile hesaplamayı sessizce '—' olarak bırakıyordu.
+    # TJK alanı tek harf veya "K:Normal", "Ç:Normal", "S:Normal" olabilir.
+    # Yalnızca alanın başındaki kodu kabul et; başka kelimelerin içindeki
+    # K/C/S harfleri pist türü olarak yorumlanmasın.
+    import re
     for value in raw_values:
-        code = value.strip().upper()
-        if code in ("S", "S."):
+        code_text = value.strip().upper()
+        match = re.match(r"^\s*([KÇCS])\s*(?::|\.|-|/|\s|$)", code_text)
+        if not match:
+            continue
+        code = match.group(1)
+        if code == "S":
             return "synthetic"
-        if code in ("C", "Ç", "C.", "Ç."):
+        if code in ("Ç", "C"):
             return "turf"
-        if code in ("K", "K."):
+        if code == "K":
             return "dirt"
     return ""
 
@@ -1300,8 +1314,10 @@ def calculate_projected_race_time(
         ])
     today_weight = _race_numeric_value(today_weight_value)
 
-    if not all(v is not None for v in
-               (last_time, last_distance, today_distance, last_weight, today_weight)):
+    # Derece tahmini için zorunlu olan üç veri: geçmiş derece, geçmiş
+    # mesafe ve bugünkü mesafe. Kilo/pist verisi eksikliği temel tahmini
+    # tamamen boş bırakmamalı; yalnızca ilgili düzeltme uygulanmaz.
+    if any(v is None for v in (last_time, last_distance, today_distance)):
         return "—"
 
     # 1) Dereceyi bugünkü mesafeye orantılı taşı.
@@ -1336,11 +1352,8 @@ def calculate_projected_race_time(
         ])
     )
 
-    # Bugünkü pist türü seçili koşu nesnesinde yoksa güvenli şekilde
-    # geçmiş kayıttaki pist türünü varsaymayız; dönüşüm belirsiz kalır.
-    if not last_surface or not today_surface:
-        return "—"
-
+    # Pist bilgisi eksikse derece/mesafe bazlı tahmini koru; bilinmeyen
+    # zemin için katsayı uydurma ve hesaplamayı tamamen iptal etme.
     # 3) Hipodrom farkı: iki pist aynı türdeyse verilen tablo katsayılarıyla
     # aynı referansa normalize edilir. Böylece hedef - geçmiş farkı uygulanır.
     last_city = _track_city_key(_rating_row_value(last, [
@@ -1355,7 +1368,7 @@ def calculate_projected_race_time(
     ])
     today_city = _track_city_key(today_city_raw)
 
-    if last_surface == today_surface:
+    if last_surface and today_surface and last_surface == today_surface:
         # Aynı hipodrom ve aynı pist türünde pist düzeltmesi sıfırdır.
         # Antalya gibi ilgili referans katsayı tablosunda bulunmayan
         # hipodromlarda da bu durum geçerlidir; tablo araması nedeniyle
@@ -1424,7 +1437,9 @@ def calculate_projected_race_time(
         track_adjustment = delta_per_100 * (today_distance / 100.0)
         projected += track_adjustment
     else:
-        return "—"
+        # Pistlerden biri bilinmiyorsa veya desteklenmeyen bir geçiş varsa
+        # temel mesafe tahmini gösterilir; belirsiz pist farkı eklenmez.
+        track_adjustment = 0.0
 
     # 4) Penetrometre: sadece veri kayıtta gerçekten varsa düzelt.
     # 3.4-3.6 referans; çok hızlı çimde -1.25 sn/1500 m,
@@ -1453,8 +1468,11 @@ def calculate_projected_race_time(
         if "track_adjustment" in locals():
             projected += track_adjustment * 0.10
 
-    weight_advantage = last_weight - today_weight
-    projected -= weight_advantage * kg_seconds
+    # Kilo düzeltmesi yalnızca iki yarışın kilosu da gerçek veriden
+    # okunabildiyse uygulanır. Eksik kilo temel derece tahminini silmez.
+    if last_weight is not None and today_weight is not None:
+        weight_advantage = last_weight - today_weight
+        projected -= weight_advantage * kg_seconds
     return round(projected, 2)
 
 
