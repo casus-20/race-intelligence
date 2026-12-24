@@ -603,9 +603,7 @@ with btn2:
     # Callback yerine tıklama sonucunu doğrudan state'e yazıyoruz.
     # Böylece Streamlit rerun sırasında gerçek analiz isteği kaybolmaz.
     if _real_clicked:
-        st.session_state["analysis_mode"] = "Gerçek veri"
-        st.session_state["real_analysis_requested"] = True
-        st.session_state["real_analysis_done"] = False
+        _request_manual_analysis()
 with btn3:
     st.button(
         "🔄 MANUEL YENİDEN ANALİZ",
@@ -1178,126 +1176,111 @@ def _kosu_format_time(seconds: float) -> str:
 
 def calculate_projected_race_time(horse: Dict[str, Any], target_race: Dict[str, Any],
                                   target_city: str, target_date: Any = None) -> str:
-    """Atın hedef tarihten önceki son geçerli derecesini bugünkü koşuya uyarlar."""
+    """Manuel/gerçek analizde zaten alınmış TJK geçmişinden hedef dereceyi hesaplar."""
+    if not isinstance(horse, dict) or not isinstance(target_race, dict):
+        return "—"
+
+    def pick(obj, keys):
+        if not isinstance(obj, dict):
+            return None
+        for key in keys:
+            value = obj.get(key)
+            if value not in (None, "", "-", "—"):
+                return value
+        return None
+
+    # Önce enrich aşamasında seçilmiş son yarış; yoksa aynı gerçek _history
+    # listesinden hedef tarihten önceki en yeni dereceyi kendimiz seç.
     last = horse.get("_last_race")
-    if not isinstance(last, dict) or not isinstance(target_race, dict):
+    if not isinstance(last, dict):
+        history = horse.get("_history") or []
+        target_dt = None
+        try:
+            if isinstance(target_date, datetime): target_dt = target_date.date()
+            elif isinstance(target_date, date): target_dt = target_date
+            elif target_date:
+                ts = str(target_date).strip()[:10]
+                for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d"):
+                    try: target_dt = datetime.strptime(ts, fmt).date(); break
+                    except ValueError: pass
+        except Exception:
+            target_dt = None
+        eligible = []
+        for row in history:
+            if not isinstance(row, dict): continue
+            raw_date = pick(row, ["date", "tarih", "Tarih", "Date"])
+            raw_time = pick(row, ["time", "derece", "Derece", "finishTime", "süre", "Sure"])
+            if not raw_date or not raw_time: continue
+            row_dt = None
+            for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d"):
+                try: row_dt = datetime.strptime(str(raw_date).strip()[:10], fmt).date(); break
+                except ValueError: pass
+            if row_dt is None or (target_dt and row_dt >= target_dt): continue
+            if _kosu_time_seconds(raw_time) is not None:
+                eligible.append((row_dt, row))
+        if eligible:
+            last = max(eligible, key=lambda x: x[0])[1]
+    if not isinstance(last, dict):
         return "—"
 
-    last_time = _kosu_time_seconds(
-        last.get("time") or last.get("derece") or last.get("Derece") or last.get("finishTime")
-    )
-    last_distance = _kosu_number(last.get("distance") or last.get("mesafe") or last.get("Msf"))
-    target_distance = _kosu_number(
-        target_race.get("distance") or (target_race.get("meta") or {}).get("distance")
-        if isinstance(target_race.get("meta"), dict) else target_race.get("distance")
-    )
-    if not target_distance:
-        target_distance = _kosu_number(target_race.get("distance"))
-    last_weight = _kosu_number(last.get("weight") or last.get("kilo") or last.get("siklet"))
-    target_weight = _kosu_number(
-        horse.get("weight") or horse.get("siklet") or horse.get("Sıklet")
-        or horse.get("kilo") or horse.get("Kilo") or horse.get("tasidigiKilo")
-        or horse.get("carriedWeight") or horse.get("weightToday")
-    )
-    if None in (last_time, last_distance, target_distance, last_weight, target_weight):
+    last_time = _kosu_time_seconds(pick(last, ["time", "derece", "Derece", "finishTime", "süre", "Sure"]))
+    last_distance = _kosu_number(pick(last, ["distance", "mesafe", "Msf", "msf", "Msf."]))
+    meta = target_race.get("meta") if isinstance(target_race.get("meta"), dict) else {}
+    target_distance = _kosu_number(pick(target_race, ["distance", "mesafe", "Msf", "msf"]) or pick(meta, ["distance", "mesafe", "Msf"]))
+    last_weight = _kosu_number(pick(last, ["weight", "kilo", "Kilo", "siklet", "Sıklet", "tasidigiKilo"]))
+    target_weight = _kosu_number(pick(horse, ["weight", "siklet", "Sıklet", "kilo", "Kilo", "tasidigiKilo", "carriedWeight", "weightToday"]))
+    if None in (last_time, last_distance, target_distance, last_weight, target_weight) or last_distance <= 0:
         return "—"
 
-    # Önce son dereceyi bugünkü mesafeye doğrusal olarak ölçekle.
     projected = last_time * (target_distance / last_distance)
-
-    last_surface = _kosu_surface(last.get("surface") or last.get("pist") or last.get("Pist"))
-    target_surface = _kosu_surface(
-        target_race.get("surface") or target_race.get("pist")
-        or ((target_race.get("meta") or {}).get("surface")
-            if isinstance(target_race.get("meta"), dict) else "")
-    )
-    last_city = _kosu_city(last.get("city") or last.get("şehir") or last.get("sehir") or last.get("hipodrom"))
+    last_surface = _kosu_surface(pick(last, ["surface", "pist", "Pist", "track", "zemin", "Surface"]))
+    target_surface = _kosu_surface(pick(target_race, ["surface", "pist", "Pist", "track", "zemin", "Surface"]) or pick(meta, ["surface", "pist", "Pist"]))
+    last_city = _kosu_city(pick(last, ["city", "şehir", "sehir", "hipodrom", "Hipodrom", "Hipo"]))
     today_city = _kosu_city(target_city)
+    if not last_surface or not target_surface:
+        return "—"
 
-    # Aynı pist türünde şehir farkı: kullanıcının verdiği saniye/100 m katsayıları.
     track_adjustment = 0.0
-    if last_surface and target_surface and last_surface == target_surface:
-        # Aynı hipodrom + aynı pist türünde şehir katsayısına ihtiyaç yoktur:
-        # pist farkı sıfırdır. Önceki sürüm, şehir katsayı tablosunda olmayan
-        # hipodromlarda bu durumda da doğrudan '—' döndürüyordu.
-        if last_city and today_city and last_city == today_city:
-            track_adjustment = 0.0
-        else:
+    if last_surface == target_surface:
+        if last_city and today_city and last_city != today_city:
             factors = _KOSU_TRACK_FACTORS.get(target_surface, {})
-            if last_city not in factors or today_city not in factors:
-                return "—"
+            if last_city not in factors or today_city not in factors: return "—"
             track_adjustment = (factors[today_city] - factors[last_city]) * target_distance / 100.0
     elif {last_surface, target_surface} == {"kum", "sentetik"}:
-        # Kum ↔ sentetik geçişinde önceki kabul korunur: sentetik 0.125 sn/100 m hızlı.
         track_adjustment = (-0.125 if target_surface == "sentetik" else 0.125) * target_distance / 100.0
     elif {last_surface, target_surface} == {"cim", "kum"}:
-        # Kullanıcının yeni kuralı: aynı hipodromda normal çim ↔ normal kum.
-        # Aralıkların orta noktaları mesafe bandına göre uygulanır.
-        if not last_city or not today_city or last_city != today_city:
-            return "—"
-        if 1200 <= target_distance <= 1400:
-            grass_to_dirt_seconds = 1.85
-        elif 1500 <= target_distance <= 1900:
-            grass_to_dirt_seconds = 2.50
-        elif target_distance >= 2000:
-            grass_to_dirt_seconds = 3.15
-        else:
-            return "—"
-        # Hedef kum ise süre ekle; hedef çim ise aynı farkı geri çıkar.
-        track_adjustment = grass_to_dirt_seconds if target_surface == "kum" else -grass_to_dirt_seconds
+        if last_city and today_city and last_city != today_city: return "—"
+        if 1200 <= target_distance <= 1400: delta = 1.85
+        elif 1500 <= target_distance <= 1900: delta = 2.50
+        elif target_distance >= 2000: delta = 3.15
+        else: return "—"
+        track_adjustment = delta if target_surface == "kum" else -delta
     elif {last_surface, target_surface} == {"cim", "sentetik"}:
-        # Çim ↔ sentetik: 0.04–0.07 sn/100 m aralığının orta noktası 0.055.
-        if not last_city or not today_city or last_city != today_city:
-            return "—"
-        grass_to_synthetic_seconds = 0.055 * target_distance / 100.0
-        track_adjustment = (grass_to_synthetic_seconds if target_surface == "sentetik"
-                            else -grass_to_synthetic_seconds)
+        if last_city and today_city and last_city != today_city: return "—"
+        delta = 0.055 * target_distance / 100.0
+        track_adjustment = delta if target_surface == "sentetik" else -delta
     else:
         return "—"
 
-    # Arap atlarında pist/hipodrom farkı düzeltmesine %10 ilave.
-    breed_text = " ".join(str(horse.get(k, "")) for k in
-                          ("breed", "irk", "ırk", "cins", "cinsi", "atCinsi",
-                           "raceType", "yasGrubu")).lower()
-    if "arap" in breed_text:
-        track_adjustment *= 1.10
+    breed_text = " ".join(str(horse.get(k, "")) for k in ("breed", "irk", "ırk", "cins", "cinsi", "atCinsi", "raceType", "yasGrubu")).lower()
+    if "arap" in breed_text: track_adjustment *= 1.10
     projected += track_adjustment
 
-    # Penetrometre yalnızca TJK yarış verisinde açıkça bulunuyorsa uygulanır.
-    # 3.1–3.3 hızlı çim: -1.25 sn/1500 m; 3.8–4.2 yumuşak çim: +3.50 sn/1500 m.
     penetrometer = None
-    meta = target_race.get("meta") if isinstance(target_race.get("meta"), dict) else {}
-    for source in (target_race, meta):
-        for key, value in source.items():
+    for source_obj in (target_race, meta):
+        for key, value in source_obj.items():
             if any(token in _kosu_norm(key) for token in ("penetrom", "pistolcumu", "zemindegeri")):
                 penetrometer = _kosu_number(value)
-                if penetrometer is not None:
-                    break
-        if penetrometer is not None:
-            break
+                if penetrometer is not None: break
+        if penetrometer is not None: break
     soft_turf = target_surface == "cim" and penetrometer is not None and penetrometer >= 3.7
     if target_surface == "cim" and penetrometer is not None:
-        if 3.1 <= penetrometer <= 3.3:
-            projected -= 1.25 * target_distance / 1500.0
-        elif 3.8 <= penetrometer <= 4.2:
-            projected += 3.50 * target_distance / 1500.0
-
-    # Kilo etkisi, bugünkü mesafe aralığına göre saniye/kg.
-    if target_distance <= 1400:
-        seconds_per_kg = 0.04
-    elif target_distance <= 1900:
-        seconds_per_kg = 0.06
-    else:
-        seconds_per_kg = 0.08
-    if soft_turf:
-        seconds_per_kg *= 1.20
-
-    # Bugünkü kilo daha hafifse derece iyileşir; ağırsa yavaşlar.
-    weight_difference = target_weight - last_weight
-    projected += weight_difference * seconds_per_kg
-    if projected <= 0:
-        return "—"
-    return _kosu_format_time(projected)
+        if 3.1 <= penetrometer <= 3.3: projected -= 1.25 * target_distance / 1500.0
+        elif 3.8 <= penetrometer <= 4.2: projected += 3.50 * target_distance / 1500.0
+    seconds_per_kg = 0.04 if target_distance <= 1400 else 0.06 if target_distance <= 1900 else 0.08
+    if soft_turf: seconds_per_kg *= 1.20
+    projected += (target_weight - last_weight) * seconds_per_kg
+    return _kosu_format_time(projected) if projected > 0 else "—"
 
 
 
@@ -4604,6 +4587,16 @@ else:
     # Geçmiş hesaplarında yalnızca bu tarihten ÖNCEKİ gün ve daha eski
     # yarışlar kullanılmalıdır; aynı gün ve sonraki kayıtlar kullanılmaz.
     selected_race["date"] = selected_date.isoformat()
+
+    # KOŞU SÜRESİ — manuel yeniden analiz dahil, güncel TJK geçmişi geldikten
+    # sonra her at için aynı projeksiyon motorunu çalıştır ve sonucu sakla.
+    # Böylece manuel analiz ile ana tablo farklı veri/hesaplama yolu kullanmaz.
+    for _kosu_horse in horses:
+        if isinstance(_kosu_horse, dict):
+            _kosu_horse["_projected_race_time"] = calculate_projected_race_time(
+                _kosu_horse, selected_race, selected_city, selected_date
+            )
+    selected_race["horses"] = horses
     # BİZİM SKOR'a yalnızca gerçek analizde kullanılan güncel horse listesi
     # gönderilir. Böylece eski state/cache sonucu kullanılmaz.
     _ranking_input = horses if isinstance(horses, list) else []
@@ -4782,7 +4775,9 @@ else:
             "EİD": display_value(horse.get("bestTime")),
             "Gny": display_value(horse.get("odds")),
             "AGF": get_horse_agf(horse),
-            "KOŞU SÜRESİ": calculate_projected_race_time(horse, selected_race, selected_city, selected_date),
+            "KOŞU SÜRESİ": horse.get("_projected_race_time") or calculate_projected_race_time(
+                horse, selected_race, selected_city, selected_date
+            ),
             "BİZİM SKOR": (
                 round(float(r["score"]), 2)
                 if r.get("score") is not None else "—"
