@@ -1368,77 +1368,83 @@ def calculate_projected_race_time(
     ])
     today_city = _track_city_key(today_city_raw)
 
+    track_adjustment = 0.0
     if last_surface and today_surface and last_surface == today_surface:
-        # Aynı hipodrom ve aynı pist türünde pist düzeltmesi sıfırdır.
-        # Antalya gibi ilgili referans katsayı tablosunda bulunmayan
-        # hipodromlarda da bu durum geçerlidir; tablo araması nedeniyle
-        # geçerli süreyi gereksiz yere "—" yapmayız.
-        if last_city and today_city and last_city == today_city:
+        # Aynı pist türünde şehir katsayısı farkı mesafeye göre uygulanır.
+        factor_table = _TRACK_FACTORS[last_surface]
+        if last_city == today_city and last_city:
             track_adjustment = 0.0
-        else:
-            factor_table = _TRACK_FACTORS[last_surface]
-            # Şehir bilgisi eksik veya katsayı tablosunda tanınmıyorsa
-            # derece hesabını durdurma. Yalnızca şehir düzeltmesini atla;
-            # bilinmeyen şehir için katsayı uydurma.
-            if last_city in factor_table and today_city in factor_table:
-                track_adjustment = (
-                    factor_table[today_city] - factor_table[last_city]
-                ) * (today_distance / 100.0)
-            else:
-                track_adjustment = 0.0
+        elif last_city in factor_table and today_city in factor_table:
+            track_adjustment = (
+                factor_table[today_city] - factor_table[last_city]
+            ) * (today_distance / 100.0)
         projected += track_adjustment
-    elif last_surface == "turf" and today_surface in ("dirt", "synthetic"):
-        # Çimden bugünkü zemine geçiş: kullanıcının verdiği aralıkların
-        # orta değeri kullanılır. Şehir farkı, hedef zeminin kendi referans
-        # tablosundan ayrıca eklenir; böylece şehirler arası kum farkı kaybolmaz.
+
+    elif last_surface and today_surface:
+        # Farklı pist türlerinde önce zemin dönüşümünü, ardından kaynak
+        # pistin kaynak şehir katsayısı ile hedef pistin hedef şehir
+        # katsayısı arasındaki farkı uygula. Her iki katsayı da kendi
+        # pist tablosundan alınır (ör. çim -> sentetikte çim tablosu
+        # kaynak şehir, sentetik tablosu hedef şehir için kullanılır).
+        source_factors = _TRACK_FACTORS.get(last_surface, {})
+        target_factors = _TRACK_FACTORS.get(today_surface, {})
+
+        # KRİTİK KUM ŞEHİR KURALI:
+        # Bugünkü pist kum ise, kullanıcının verdiği her şehrin ayrı kum
+        # katsayısı (saniye/100 m) hem geçmiş şehrin hem hedef şehrin
+        # konumunu kum referansına göre karşılaştırmak için kullanılır.
+        # Böylece örneğin Çim/Ankara -> Kum/Bursa geçişinde Ankara'nın
+        # kum 0.00 ve Bursa'nın kum +0.05 değeri kaybolmaz.
         if today_surface == "dirt":
-            surface_transition_per_100 = 0.15  # +0.12 ile +0.18 aralığının ortası
-            destination_factors = _TRACK_FACTORS["dirt"]  # Ankara referansı
-        else:
-            surface_transition_per_100 = 0.055  # +0.04 ile +0.07 aralığının ortası
-            destination_factors = _TRACK_FACTORS["synthetic"]  # İstanbul referansı
+            source_factors = _TRACK_FACTORS["dirt"]
+            target_factors = _TRACK_FACTORS["dirt"]
 
-        # Şehirler arası farkta yalnızca kullanıcının verdiği hedef-zemin
-        # şehir tablosu kullanılır. Kaynak veya hedef şehir tabloda yoksa
-        # sıfır/tahmini katsayı üretmeyiz; sonuç hesaplanamaz.
-        source_city_factor = destination_factors.get(last_city)
-        target_city_factor = destination_factors.get(today_city)
-
-        # Zemin dönüşüm katsayısı tek başına da hesaplanabilir. Şehir farkı
-        # yalnızca her iki şehir de kullanıcının verdiği ilgili tabloda varsa
-        # eklenir. Tabloda olmayan şehre 0.00 veya başka bir değer atanmaz.
+        # Şehir farkı ilgili pist tablosunda iki şehir de tanımlıysa
+        # uygulanır; bilinmeyen şehre katsayı uydurulmaz.
         city_delta_per_100 = 0.0
-        if source_city_factor is not None and target_city_factor is not None:
-            city_delta_per_100 = target_city_factor - source_city_factor
+        if last_city in source_factors and today_city in target_factors:
+            city_delta_per_100 = (
+                target_factors[today_city] - source_factors[last_city]
+            )
 
-        transition_delta_per_100 = surface_transition_per_100 + city_delta_per_100
-        track_adjustment = transition_delta_per_100 * (today_distance / 100.0)
-        projected += track_adjustment
-    elif {last_surface, today_surface} == {"dirt", "synthetic"}:
-        # Kum-sentetik geçişinde önce iki şehrin kendi referans katsayıları,
-        # ardından ortalama 0.125 sn/100 m zemin farkı uygulanır.
-        dirt_city = last_city if last_surface == "dirt" else today_city
-        synth_city = last_city if last_surface == "synthetic" else today_city
-        dirt_factor = _TRACK_FACTORS["dirt"].get(dirt_city)
-        synth_factor = _TRACK_FACTORS["synthetic"].get(synth_city)
-        dirt_to_synth = -0.125
-
-        # Temel kum-sentetik dönüşümü kullanıcının verdiği 0.125 sn/100 m
-        # ortalamasıdır. Şehir farkı yalnızca iki şehir de kendi tablolarında
-        # mevcutsa eklenir; eksik şehir için katsayı uydurulmaz.
-        if last_surface == "dirt":
-            delta_per_100 = dirt_to_synth
-            if dirt_factor is not None and synth_factor is not None:
-                delta_per_100 += synth_factor - dirt_factor
+        distance_units = today_distance / 100.0
+        if last_surface == "turf" and today_surface == "dirt":
+            # Kullanıcının belirlediği çim -> kum geçiş orta değerleri.
+            if 1200 <= today_distance <= 1400:
+                surface_delta = 1.85
+            elif 1500 <= today_distance <= 1900:
+                surface_delta = 2.50
+            elif today_distance >= 2000:
+                surface_delta = 3.15
+            else:
+                # Tanımlanmamış mesafe aralığında doğrusal 0.15 sn/100 m.
+                surface_delta = 0.15 * distance_units
+        elif last_surface == "dirt" and today_surface == "turf":
+            if 1200 <= today_distance <= 1400:
+                surface_delta = -1.85
+            elif 1500 <= today_distance <= 1900:
+                surface_delta = -2.50
+            elif today_distance >= 2000:
+                surface_delta = -3.15
+            else:
+                surface_delta = -0.15 * distance_units
+        elif last_surface == "turf" and today_surface == "synthetic":
+            surface_delta = 0.055 * distance_units
+        elif last_surface == "synthetic" and today_surface == "turf":
+            surface_delta = -0.055 * distance_units
+        elif last_surface == "dirt" and today_surface == "synthetic":
+            surface_delta = -0.125 * distance_units
+        elif last_surface == "synthetic" and today_surface == "dirt":
+            surface_delta = 0.125 * distance_units
         else:
-            delta_per_100 = -dirt_to_synth
-            if dirt_factor is not None and synth_factor is not None:
-                delta_per_100 += dirt_factor - synth_factor
-        track_adjustment = delta_per_100 * (today_distance / 100.0)
+            # Tanımlanmamış pist çifti için varsayılan çevrim üretme.
+            surface_delta = 0.0
+
+        track_adjustment = surface_delta + city_delta_per_100 * distance_units
         projected += track_adjustment
+
     else:
-        # Pistlerden biri bilinmiyorsa veya desteklenmeyen bir geçiş varsa
-        # temel mesafe tahmini gösterilir; belirsiz pist farkı eklenmez.
+        # Pist türü bilinmiyorsa yalnızca mesafe bazlı derece tahmini korunur.
         track_adjustment = 0.0
 
     # 4) Penetrometre: sadece veri kayıtta gerçekten varsa düzelt.
