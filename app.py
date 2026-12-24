@@ -1092,8 +1092,37 @@ def get_horse_weight(
 
 
 
+def _race_unwrap_value(value: Any, preferred_keys=None, depth: int = 0) -> Any:
+    """TJK alanları scalar yerine {value/name/text/...} nesnesi gelirse aç."""
+    if depth > 6 or value in (None, "", "-", "—", [], {}):
+        return None
+    if isinstance(value, dict):
+        keys = preferred_keys or ("value", "val", "text", "display", "name", "label", "code", "result", "time", "derece", "distance", "weight", "kg")
+        lowered = {str(k).casefold(): v for k, v in value.items()}
+        for key in keys:
+            candidate = lowered.get(str(key).casefold())
+            if candidate not in (None, "", "-", "—", [], {}):
+                unwrapped = _race_unwrap_value(candidate, preferred_keys, depth + 1)
+                if unwrapped not in (None, "", "-", "—", [], {}):
+                    return unwrapped
+        for candidate in value.values():
+            if isinstance(candidate, (dict, list, tuple)):
+                unwrapped = _race_unwrap_value(candidate, preferred_keys, depth + 1)
+                if unwrapped not in (None, "", "-", "—", [], {}):
+                    return unwrapped
+        return None
+    if isinstance(value, (list, tuple)):
+        for candidate in value:
+            unwrapped = _race_unwrap_value(candidate, preferred_keys, depth + 1)
+            if unwrapped not in (None, "", "-", "—", [], {}):
+                return unwrapped
+        return None
+    return value
+
+
 def _race_numeric_value(value: Any) -> float | None:
-    """Mesafe/kilo alanlarından güvenilir sayısal değeri çıkarır."""
+    """Mesafe/kilo alanlarından scalar veya iç içe TJK nesnesinden sayı çıkarır."""
+    value = _race_unwrap_value(value, ("value", "val", "text", "display", "name", "distance", "distanceMeters", "weight", "kg", "kilo", "siklet"))
     if value in (None, "", "-", "—"):
         return None
     text = str(value).strip().replace(",", ".")
@@ -1108,7 +1137,8 @@ def _race_numeric_value(value: Any) -> float | None:
 
 
 def _race_time_seconds(value: Any) -> float | None:
-    """TJK 1.22.12 / 1:22.12 / 82.12 derece biçimlerini saniyeye çevirir."""
+    """TJK derece alanını scalar veya iç içe nesneden saniyeye çevirir."""
+    value = _race_unwrap_value(value, ("value", "val", "text", "display", "time", "derece", "finishTime", "finish_time", "resultTime", "result"))
     if value in (None, "", "-", "—"):
         return None
     text = str(value).strip().replace(",", ".")
@@ -1163,6 +1193,7 @@ _TRACK_FACTORS = {
 }
 
 def _track_city_key(value: Any) -> str:
+    value = _race_unwrap_value(value, ("value", "val", "text", "display", "name", "label", "city", "cityName", "hippodrome", "venue"))
     text = str(value or "").strip().lower()
     text = (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
                 .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
@@ -1186,7 +1217,7 @@ def _track_city_key(value: Any) -> str:
 
 def _race_surface_kind(*values: Any) -> str:
     """TJK geçmiş/program pist adlarını ve tek harfli pist kodlarını çözer."""
-    raw_values = [str(v or "").strip() for v in values if v not in (None, "")]
+    raw_values = [str(_race_unwrap_value(v, ("value", "val", "text", "display", "name", "label", "code", "surface", "trackType")) or "").strip() for v in values if v not in (None, "")]
     text = " ".join(raw_values).lower()
     text = (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
                 .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
@@ -1216,7 +1247,7 @@ def _race_penetrometer(*records: Any) -> float | None:
     for record in records:
         if not isinstance(record, dict):
             continue
-        value = _first_value(record, list(keys))
+        value = _rating_row_value(record, list(keys))
         number = _race_numeric_value(value)
         if number is not None and 2.5 <= number <= 5.5:
             return number
@@ -1248,11 +1279,14 @@ def calculate_projected_race_time(
         "distanceMeters", "distance_meters"
     ]))
     target_meta = target_race.get("meta") if isinstance(target_race.get("meta"), dict) else {}
-    today_distance_value = _first_value(target_race, [
-        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF", "DISTANCE"
-    ]) or _first_value(target_meta, [
-        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF"
+    today_distance_value = _rating_row_value(target_race, [
+        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF",
+        "DISTANCE", "distanceMeters", "distance_meters"
     ])
+    if today_distance_value in (None, "", [], {}):
+        today_distance_value = _rating_row_value(target_meta, [
+            "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF"
+        ])
     today_distance = _race_numeric_value(today_distance_value)
     last_weight = _race_numeric_value(_rating_row_value(last, [
         "weight", "Weight", "WEIGHT", "kilo", "Kilo", "KILO",
@@ -1260,9 +1294,9 @@ def calculate_projected_race_time(
     ]))
     today_weight_value = get_horse_weight(horse)
     if today_weight_value in (None, "", "-", "—"):
-        today_weight_value = _first_value(horse, [
+        today_weight_value = _rating_row_value(horse, [
             "weight", "Weight", "WEIGHT", "kilo", "Kilo", "KILO",
-            "siklet", "Siklet", "Sıklet", "SIKLET"
+            "siklet", "Siklet", "Sıklet", "SIKLET", "carriedWeight", "carried_weight"
         ])
     today_weight = _race_numeric_value(today_weight_value)
 
@@ -1286,17 +1320,17 @@ def calculate_projected_race_time(
         _rating_row_value(last, [
             "surface", "Surface", "SURFACE", "pist", "Pist", "PIST", "PİST",
             "track", "pistTuru", "pistAdi", "pist_adi", "PISTADI_TR",
-            "zemin", "zeminTuru", "zemin_turu"
+            "zemin", "zeminTuru", "zemin_turu", "trackType", "track_type"
         ]),
         _rating_row_value(last_meta, ["surface", "pist", "Pist", "PIST", "zemin"])
     )
     today_surface = _race_surface_kind(
-        _first_value(target_race, [
+        _rating_row_value(target_race, [
             "surface", "Surface", "SURFACE", "pist", "Pist", "PIST", "PİST",
             "track", "pistTuru", "pistAdi", "pist_adi", "PISTADI_TR",
-            "zemin", "zeminTuru", "zemin_turu"
+            "zemin", "zeminTuru", "zemin_turu", "trackType", "track_type"
         ]),
-        _first_value(target_meta, [
+        _rating_row_value(target_meta, [
             "surface", "Surface", "SURFACE", "pist", "Pist", "PIST", "PİST",
             "pistAdi", "pist_adi", "PISTADI_TR", "zemin", "zeminTuru", "zemin_turu"
         ])
@@ -1311,12 +1345,15 @@ def calculate_projected_race_time(
     # aynı referansa normalize edilir. Böylece hedef - geçmiş farkı uygulanır.
     last_city = _track_city_key(_rating_row_value(last, [
         "city", "City", "CITY", "şehir", "Sehir", "Şehir",
-        "hipodrom", "Hipodrom", "Hipo", "hipodromAdi", "trackName"
+        "hipodrom", "Hipodrom", "Hipo", "hipodromAdi", "trackName",
+        "track", "venue", "venueName", "hippodrome"
     ]))
-    today_city = _track_city_key(target_city or _first_value(target_race, [
+    today_city_raw = target_city or _rating_row_value(target_race, [
         "city", "City", "CITY", "şehir", "Sehir", "Şehir",
-        "hipodrom", "Hipodrom", "Hipo", "hipodromAdi", "trackName"
-    ]))
+        "hipodrom", "Hipodrom", "Hipo", "hipodromAdi", "trackName",
+        "track", "venue", "venueName", "hippodrome"
+    ])
+    today_city = _track_city_key(today_city_raw)
 
     if last_surface == today_surface:
         # Aynı hipodrom ve aynı pist türünde pist düzeltmesi sıfırdır.
@@ -1327,11 +1364,15 @@ def calculate_projected_race_time(
             track_adjustment = 0.0
         else:
             factor_table = _TRACK_FACTORS[last_surface]
-            if last_city not in factor_table or today_city not in factor_table:
-                return "—"
-            track_adjustment = (
-                factor_table[today_city] - factor_table[last_city]
-            ) * (today_distance / 100.0)
+            # Şehir bilgisi eksik veya katsayı tablosunda tanınmıyorsa
+            # derece hesabını durdurma. Yalnızca şehir düzeltmesini atla;
+            # bilinmeyen şehir için katsayı uydurma.
+            if last_city in factor_table and today_city in factor_table:
+                track_adjustment = (
+                    factor_table[today_city] - factor_table[last_city]
+                ) * (today_distance / 100.0)
+            else:
+                track_adjustment = 0.0
         projected += track_adjustment
     elif last_surface == "turf" and today_surface in ("dirt", "synthetic"):
         # Çimden bugünkü zemine geçiş: kullanıcının verdiği aralıkların
