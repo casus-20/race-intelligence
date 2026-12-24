@@ -1196,6 +1196,8 @@ def calculate_projected_race_time(horse: Dict[str, Any], target_race: Dict[str, 
     last_weight = _kosu_number(last.get("weight") or last.get("kilo") or last.get("siklet"))
     target_weight = _kosu_number(
         horse.get("weight") or horse.get("siklet") or horse.get("Sıklet")
+        or horse.get("kilo") or horse.get("Kilo") or horse.get("tasidigiKilo")
+        or horse.get("carriedWeight") or horse.get("weightToday")
     )
     if None in (last_time, last_distance, target_distance, last_weight, target_weight):
         return "—"
@@ -1215,10 +1217,16 @@ def calculate_projected_race_time(horse: Dict[str, Any], target_race: Dict[str, 
     # Aynı pist türünde şehir farkı: kullanıcının verdiği saniye/100 m katsayıları.
     track_adjustment = 0.0
     if last_surface and target_surface and last_surface == target_surface:
-        factors = _KOSU_TRACK_FACTORS.get(target_surface, {})
-        if last_city not in factors or today_city not in factors:
-            return "—"
-        track_adjustment = (factors[today_city] - factors[last_city]) * target_distance / 100.0
+        # Aynı hipodrom + aynı pist türünde şehir katsayısına ihtiyaç yoktur:
+        # pist farkı sıfırdır. Önceki sürüm, şehir katsayı tablosunda olmayan
+        # hipodromlarda bu durumda da doğrudan '—' döndürüyordu.
+        if last_city and today_city and last_city == today_city:
+            track_adjustment = 0.0
+        else:
+            factors = _KOSU_TRACK_FACTORS.get(target_surface, {})
+            if last_city not in factors or today_city not in factors:
+                return "—"
+            track_adjustment = (factors[today_city] - factors[last_city]) * target_distance / 100.0
     elif {last_surface, target_surface} == {"kum", "sentetik"}:
         # Kum ↔ sentetik geçişinde önceki kabul korunur: sentetik 0.125 sn/100 m hızlı.
         track_adjustment = (-0.125 if target_surface == "sentetik" else 0.125) * target_distance / 100.0
