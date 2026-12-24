@@ -1173,24 +1173,111 @@ def _format_race_time(seconds: float | None) -> str:
 
 
 
-# Hipodrom pist karakteri katsayıları (saniye / 100 metre).
-# Kum: Ankara referanslı. Çim: Ankara 75. Yıl referanslı.
-# Sentetik: İstanbul Veliefendi referanslı.
+# Hipodrom pist karakteri dönüşüm katsayıları.
+# Kum değerleri kullanıcının verdiği tabloya göre saniye cinsindendir;
+# Ankara 75. Yıl referans pistidir. Her mesafe bandında alt/üst uç
+# değerleri ayrı tutulur ve aradaki mesafeler doğrusal enterpole edilir.
+_DIRT_TRACK_DISTANCE_TABLE = {
+    "ankara": ((1200, 0.00), (1400, 0.00), (1500, 0.00), (1900, 0.00), (2000, 0.00), (2200, 0.00)),
+    "bursa": ((1200, 0.60), (1400, 0.70), (1500, 0.80), (1900, 1.00), (2000, 1.10), (2200, 1.25)),
+    "izmir": ((1200, 0.85), (1400, 1.00), (1500, 1.10), (1900, 1.35), (2000, 1.45), (2200, 1.60)),
+    "adana": ((1200, 0.95), (1400, 1.15), (1500, 1.25), (1900, 1.55), (2000, 1.65), (2200, 1.85)),
+    "kocaeli": ((1200, 1.45), (1400, 1.70), (1500, 1.85), (1900, 2.30), (2000, 2.45), (2200, 2.70)),
+    "elazig": ((1200, 2.40), (1400, 2.80), (1500, 3.00), (1900, 3.80), (2000, 4.00), (2200, 4.50)),
+    "diyarbakir": ((1200, 2.90), (1400, 3.35), (1500, 3.60), (1900, 4.55), (2000, 4.80), (2200, 5.30)),
+    "sanliurfa": ((1200, 3.10), (1400, 3.65), (1500, 3.90), (1900, 4.95), (2000, 5.20), (2200, 5.75)),
+}
+
+# Çim pistte hipodrom katsayıları mevcut çalışan davranış korunarak
+# saniye/100 m olarak tutulur. Sentetik pist ise kullanıcının verdiği
+# mesafe tablosuna göre İstanbul Veliefendi referans alınarak hesaplanır.
 _TRACK_FACTORS = {
     "turf": {
         "ankara": 0.00, "adana": 0.03, "izmir": 0.04,
         "istanbul": 0.06, "bursa": 0.08,
     },
-    "dirt": {
-        "ankara": 0.00, "bursa": 0.05, "izmir": 0.07,
-        "adana": 0.08, "kocaeli": 0.12, "elazig": 0.20,
-        "diyarbakir": 0.24, "sanliurfa": 0.26,
-    },
-    "synthetic": {
-        "istanbul": 0.00, "izmir": -0.02,
-        "adana": -0.05, "antalya": -0.08,
-    },
 }
+
+_SYNTHETIC_TRACK_DISTANCE_TABLE = {
+    "istanbul": ((1200, 0.00), (1400, 0.00), (1500, 0.00), (1900, 0.00), (2000, 0.00), (2200, 0.00)),
+    "izmir": ((1200, -0.25), (1400, -0.30), (1500, -0.30), (1900, -0.40), (2000, -0.40), (2200, -0.50)),
+    "adana": ((1200, -0.60), (1400, -0.70), (1500, -0.75), (1900, -0.95), (2000, -1.00), (2200, -1.15)),
+    "antalya": ((1200, -0.95), (1400, -1.15), (1500, -1.20), (1900, -1.55), (2000, -1.60), (2200, -1.80)),
+}
+
+def _dirt_track_offset(city: str, distance: float) -> float | None:
+    """Verilen kum pist tablosundan, mesafeye göre Ankara referans farkını döndürür."""
+    points = _DIRT_TRACK_DISTANCE_TABLE.get(city)
+    if not points or distance is None:
+        return None
+    # Tablo uçlarının dışındaki mesafelerde en yakın uç bandın eğimiyle
+    # kontrollü doğrusal uzatma yapılır; 1200-2200 arasındaki tüm mesafeler
+    # ise doğrudan tablo noktaları arasında enterpole edilir.
+    if distance <= points[0][0]:
+        (x1, y1), (x2, y2) = points[0], points[1]
+    elif distance >= points[-1][0]:
+        (x1, y1), (x2, y2) = points[-2], points[-1]
+    else:
+        for i in range(len(points) - 1):
+            if points[i][0] <= distance <= points[i + 1][0]:
+                (x1, y1), (x2, y2) = points[i], points[i + 1]
+                break
+    ratio = (distance - x1) / (x2 - x1)
+    return round(y1 + (y2 - y1) * ratio, 6)
+
+def _synthetic_track_offset(city: str, distance: float) -> float | None:
+    """Sentetik pistte İstanbul referans farkını mesafeye göre döndürür."""
+    return _interpolate_track_table(_SYNTHETIC_TRACK_DISTANCE_TABLE, city, distance)
+
+
+def _interpolate_track_table(table: dict, city: str, distance: float) -> float | None:
+    points = table.get(city)
+    if not points or distance is None:
+        return None
+    if distance <= points[0][0]:
+        (x1, y1), (x2, y2) = points[0], points[1]
+    elif distance >= points[-1][0]:
+        (x1, y1), (x2, y2) = points[-2], points[-1]
+    else:
+        for i in range(len(points) - 1):
+            if points[i][0] <= distance <= points[i + 1][0]:
+                (x1, y1), (x2, y2) = points[i], points[i + 1]
+                break
+    return round(y1 + (y2 - y1) * ((distance - x1) / (x2 - x1)), 6)
+
+
+def _track_city_offset(surface: str, city: str, distance: float) -> float | None:
+    """Her pist türünün kendi referansına göre şehir farkını verir."""
+    if surface == "dirt":
+        return _dirt_track_offset(city, distance)
+    if surface == "synthetic":
+        return _synthetic_track_offset(city, distance)
+    if surface == "turf":
+        factor = _TRACK_FACTORS.get("turf", {}).get(city)
+        return None if factor is None else round(factor * distance / 100.0, 6)
+    return None
+
+
+def _turf_penetrometer_adjustment(penetrometer: float, distance: float) -> float:
+    """Çim zemin farkını 1500 m referansıyla doğrusal enterpole eder."""
+    # 3.1: -1.50 sn, 3.3: -1.00 sn; 3.4-3.6: normal (0 sn).
+    # 3.8: +2.50 sn, 4.0: +3.50 sn, 4.2: +4.50 sn.
+    points = ((3.1, -1.50), (3.3, -1.00), (3.4, 0.00),
+              (3.6, 0.00), (3.8, 2.50), (4.0, 3.50), (4.2, 4.50))
+    if penetrometer <= points[0][0]:
+        per_1500 = points[0][1]
+    elif penetrometer >= points[-1][0]:
+        per_1500 = points[-1][1]
+    else:
+        per_1500 = 0.0
+        for i in range(len(points) - 1):
+            x1, y1 = points[i]
+            x2, y2 = points[i + 1]
+            if x1 <= penetrometer <= x2:
+                ratio = (penetrometer - x1) / (x2 - x1)
+                per_1500 = y1 + (y2 - y1) * ratio
+                break
+    return per_1500 * (distance / 1500.0)
 
 def _race_normalize_text(value: Any) -> str:
     """Türkçe karakterleri ve Unicode birleşik noktaları güvenli normalize et."""
@@ -1275,7 +1362,8 @@ def calculate_projected_race_time(
     """
     Son koşunun derecesini bugünkü mesafeye taşır; kilo ve pist/hipodrom
     farklarını düzeltir. Yalnızca _last_race (hedef tarihten önceki son
-    yarış) kullanılır. Dönüşüm katsayıları saniye/100 m'dir.
+    yarış) kullanılır. Kum ve sentetik hipodrom farkları mesafe tablolarından;
+    çim hipodrom farkları mevcut saniye/100 m katsayılarından alınır.
     """
     last = horse.get("_last_race") if isinstance(horse, dict) else None
     if not isinstance(last, dict) or not isinstance(target_race, dict):
@@ -1370,14 +1458,12 @@ def calculate_projected_race_time(
 
     track_adjustment = 0.0
     if last_surface and today_surface and last_surface == today_surface:
-        # Aynı pist türünde şehir katsayısı farkı mesafeye göre uygulanır.
-        factor_table = _TRACK_FACTORS[last_surface]
-        if last_city == today_city and last_city:
-            track_adjustment = 0.0
-        elif last_city in factor_table and today_city in factor_table:
-            track_adjustment = (
-                factor_table[today_city] - factor_table[last_city]
-            ) * (today_distance / 100.0)
+        # Aynı pist türünde hedef hipodrom farkı - kaynak hipodrom farkı.
+        # Kum ve sentetik mesafeye özel tablolardan; çim mevcut katsayıdan alınır.
+        source_offset = _track_city_offset(last_surface, last_city, today_distance)
+        target_offset = _track_city_offset(today_surface, today_city, today_distance)
+        if source_offset is not None and target_offset is not None:
+            track_adjustment = target_offset - source_offset
         projected += track_adjustment
 
     elif last_surface and today_surface:
@@ -1389,23 +1475,14 @@ def calculate_projected_race_time(
         source_factors = _TRACK_FACTORS.get(last_surface, {})
         target_factors = _TRACK_FACTORS.get(today_surface, {})
 
-        # KRİTİK KUM ŞEHİR KURALI:
-        # Bugünkü pist kum ise, kullanıcının verdiği her şehrin ayrı kum
-        # katsayısı (saniye/100 m) hem geçmiş şehrin hem hedef şehrin
-        # konumunu kum referansına göre karşılaştırmak için kullanılır.
-        # Böylece örneğin Çim/Ankara -> Kum/Bursa geçişinde Ankara'nın
-        # kum 0.00 ve Bursa'nın kum +0.05 değeri kaybolmaz.
-        if today_surface == "dirt":
-            source_factors = _TRACK_FACTORS["dirt"]
-            target_factors = _TRACK_FACTORS["dirt"]
-
-        # Şehir farkı ilgili pist tablosunda iki şehir de tanımlıysa
-        # uygulanır; bilinmeyen şehre katsayı uydurulmaz.
-        city_delta_per_100 = 0.0
-        if last_city in source_factors and today_city in target_factors:
-            city_delta_per_100 = (
-                target_factors[today_city] - source_factors[last_city]
-            )
+        # Kaynak şehir farkı kaynak pist tablosundan, hedef şehir farkı
+        # hedef pist tablosundan alınır. Örn. Urfa kum -> Antalya sentetik:
+        # Antalya sentetik offset - Urfa kum offset.
+        source_city_offset = _track_city_offset(last_surface, last_city, today_distance)
+        target_city_offset = _track_city_offset(today_surface, today_city, today_distance)
+        city_delta = (target_city_offset - source_city_offset
+                      if source_city_offset is not None and target_city_offset is not None
+                      else 0.0)
 
         distance_units = today_distance / 100.0
         if last_surface == "turf" and today_surface == "dirt":
@@ -1440,23 +1517,20 @@ def calculate_projected_race_time(
             # Tanımlanmamış pist çifti için varsayılan çevrim üretme.
             surface_delta = 0.0
 
-        track_adjustment = surface_delta + city_delta_per_100 * distance_units
+        track_adjustment = surface_delta + city_delta
         projected += track_adjustment
 
     else:
         # Pist türü bilinmiyorsa yalnızca mesafe bazlı derece tahmini korunur.
         track_adjustment = 0.0
 
-    # 4) Penetrometre: sadece veri kayıtta gerçekten varsa düzelt.
-    # 3.4-3.6 referans; çok hızlı çimde -1.25 sn/1500 m,
-    # yumuşak çimde +3.5 sn/1500 m orta değerleri kullanılır.
+    # 4) Çim penetrometresi: 3.4-3.6 normal referans kabul edilir.
+    # Kullanıcının onayladığı aralıklara göre 1500 m bazında doğrusal
+    # enterpolasyon yapılır; diğer mesafelere orantılı taşınır.
     if today_surface == "turf":
         penetrometer = _race_penetrometer(target_race, target_race.get("meta"))
         if penetrometer is not None:
-            if 3.1 <= penetrometer <= 3.3:
-                projected -= 1.25 * (today_distance / 1500.0)
-            elif 3.8 <= penetrometer <= 4.2:
-                projected += 3.50 * (today_distance / 1500.0)
+            projected += _turf_penetrometer_adjustment(penetrometer, today_distance)
 
     # 5) Kilo etkisi: çimde 3.7+ yumuşak zeminde %20 artır.
     if today_surface == "turf":
