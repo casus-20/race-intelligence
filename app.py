@@ -1091,6 +1091,106 @@ def get_horse_weight(
     return f"{base}\n{extra}" if extra else base
 
 
+
+def _race_numeric_value(value: Any) -> float | None:
+    """Mesafe/kilo alanlarından güvenilir sayısal değeri çıkarır."""
+    if value in (None, "", "-", "—"):
+        return None
+    text = str(value).strip().replace(",", ".")
+    match = re.search(r"\d+(?:\.\d+)?", text)
+    if not match:
+        return None
+    try:
+        number = float(match.group(0))
+        return number if number > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _race_time_seconds(value: Any) -> float | None:
+    """TJK 1.22.12 / 1:22.12 / 82.12 derece biçimlerini saniyeye çevirir."""
+    if value in (None, "", "-", "—"):
+        return None
+    text = str(value).strip().replace(",", ".")
+    # TJK'nın yaygın dakika.saniye.salise gösterimi: 1.22.12
+    match = re.fullmatch(r"(\d+)[.:](\d{1,2})[.:](\d{1,2})", text)
+    if match:
+        minutes, seconds, hundredths = map(int, match.groups())
+        if seconds >= 60 or hundredths >= 100:
+            return None
+        return minutes * 60.0 + seconds + hundredths / 100.0
+    # Dakika:saniye.salise
+    match = re.fullmatch(r"(\d+):(\d{1,2})\.(\d{1,2})", text)
+    if match:
+        minutes, seconds, hundredths = map(int, match.groups())
+        if seconds >= 60 or hundredths >= 100:
+            return None
+        return minutes * 60.0 + seconds + hundredths / 100.0
+    # Saniye cinsinden ondalıklı derece: 82.12
+    try:
+        result = float(text)
+        return result if result > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_race_time(seconds: float | None) -> str:
+    if seconds is None or not math.isfinite(seconds) or seconds <= 0:
+        return "—"
+    minutes = int(seconds // 60)
+    remain = seconds - minutes * 60
+    return f"{minutes}.{remain:05.2f}" if minutes else f"{remain:.2f}"
+
+
+def calculate_projected_race_time(horse: Dict[str, Any], target_race: Dict[str, Any]) -> float | str:
+    """
+    Son gerçek koşunun derecesini bugünkü mesafeye orantılar; bugünkü kilo
+    avantaj/dezavantajını bugünkü mesafenin katsayısıyla uygular.
+    Yalnızca geçmişteki _last_race kaydını kullanır.
+    """
+    last = horse.get("_last_race") if isinstance(horse, dict) else None
+    if not isinstance(last, dict):
+        return "—"
+
+    last_time = _race_time_seconds(_first_value(last, [
+        "time", "derece", "Derece", "finishTime", "finish_time", "resultTime"
+    ]))
+    last_distance = _race_numeric_value(_first_value(last, [
+        "distance", "mesafe", "msf", "Msf"
+    ]))
+    today_distance_value = (
+        target_race.get("distance")
+        or (target_race.get("meta") or {}).get("distance")
+        if isinstance(target_race, dict) else None
+    )
+    today_distance = _race_numeric_value(today_distance_value)
+
+    last_weight = _race_numeric_value(_first_value(last, [
+        "weight", "kilo", "siklet", "Sıklet"
+    ]))
+    today_weight = _race_numeric_value(get_horse_weight(horse))
+
+    if not all(v is not None for v in (last_time, last_distance, today_distance, last_weight, today_weight)):
+        return "—"
+
+    # Dereceyi önce bugünkü mesafeye çevir.
+    projected = last_time * (today_distance / last_distance)
+
+    # Mesafe katsayısı bugünkü koşunun mesafesine göre seçilir.
+    if today_distance <= 1400:
+        kg_seconds = 0.04
+    elif today_distance <= 1900:
+        kg_seconds = 0.06
+    else:
+        kg_seconds = 0.08
+
+    # Pozitif fark: bugün daha hafif kilo -> süre düşer.
+    # Negatif fark: bugün daha ağır kilo -> süre eklenir.
+    weight_advantage = last_weight - today_weight
+    projected -= weight_advantage * kg_seconds
+    return round(projected, 2)
+
+
 def get_horse_jockey(
     horse: Dict[str, Any],
 ) -> str:
@@ -4572,6 +4672,7 @@ else:
             "EİD": display_value(horse.get("bestTime")),
             "Gny": display_value(horse.get("odds")),
             "AGF": get_horse_agf(horse),
+            "KOŞU SÜRESİ": calculate_projected_race_time(horse, selected_race),
             "BİZİM SKOR": (
                 round(float(r["score"]), 2)
                 if r.get("score") is not None else "—"
@@ -4595,7 +4696,7 @@ else:
     display_columns = [
         "No", "At İsmi", "Yaş", "Orijin (Baba-Anne)", "Kilo", "Jokey",
         "Sahip / Antrenör", "St", "HP", "Son 6 Y.", "KGS", "s20", "EİD", "Gny", "AGF",
-        "BİZİM SKOR", "REYTİNG", "GÜNCEL SINIF",
+        "KOŞU SÜRESİ", "BİZİM SKOR", "REYTİNG", "GÜNCEL SINIF",
         "SON GALOP", "SON KOŞU", "BU YIL KAZANÇ", "TOPLAM KAZANÇ",
     ]
     df = pd.DataFrame(table_rows)
@@ -5575,7 +5676,7 @@ else:
         "EİD", width=75, minWidth=65, cellRenderer=eid_renderer, cellClass="ri-eid-cell"
     )
     gb.configure_column("Gny", width=60, minWidth=60, maxWidth=60, resizable=False, cellStyle=JsCode("function(params){return {color:'#00a6b2',fontWeight:'900'};}"), cellClass="ri-left-centered-cell")
-    gb.configure_column("AGF", width=70, minWidth=70, maxWidth=70, resizable=False, cellRenderer=agf_renderer, cellClass="ri-left-centered-cell")
+    # KOŞU SÜRESİ sütunu, puan renderer tanımlandıktan sonra yapılandırılır.
     # BİZİM SKOR / REYTİNG: aynı renk sıralamasıyla hücre dolgulu çerçeve; GÜNCEL SINIF dairesel.
     # Her sütunda ilk 5 değer koyu yeşilden açık yeşile renklendirilir.
     # GÜNCEL SINIF farkında negatif değer kırmızı, pozitif değer mavi yazılır.
@@ -5618,11 +5719,13 @@ else:
             // BİZİM SKOR: en yüksek 4 mavi tonları, en düşük 3 kırmızı tonları,
             // ortadakiler sarı tonları. Mavi/kırmızı yazı beyaz, sarı siyah.
             // ------------------------------------------------------------
-            if (field === 'BİZİM SKOR') {
-                const sorted = values.slice().sort(function(a,b){ return b-a; });
+            if (field === 'BİZİM SKOR' || field === 'KOŞU SÜRESİ') {
+                // KOŞU SÜRESİ'nde düşük derece daha iyidir; renk mantığı BİZİM SKOR ile aynıdır.
+                const fasterIsBetter = field === 'KOŞU SÜRESİ';
+                const sorted = values.slice().sort(function(a,b){ return fasterIsBetter ? a-b : b-a; });
                 const idx = sorted.indexOf(value);
                 const rankHigh = idx + 1;
-                const sortedAsc = values.slice().sort(function(a,b){ return a-b; });
+                const sortedAsc = values.slice().sort(function(a,b){ return fasterIsBetter ? b-a : a-b; });
                 const rankLow = sortedAsc.indexOf(value) + 1;
 
                 if (rankHigh <= Math.min(4, sorted.length)) {
@@ -5736,10 +5839,15 @@ else:
                 }
             }
 
-            const scoreText = String(params.value == null ? '' : params.value);
+            let scoreText = String(params.value == null ? '' : params.value);
+            if (field === 'KOŞU SÜRESİ' && isFinite(value)) {
+                const mins = Math.floor(value / 60);
+                const remain = (value - mins * 60).toFixed(2);
+                scoreText = mins > 0 ? (mins + '.' + remain.padStart(5, '0')) : remain;
+            }
             const digits = scoreText.replace(/[^0-9]/g, '').length;
             const fontSize = digits >= 6 ? 13 : (digits >= 5 ? 14 : 15);
-            const isScoreCell = field === 'BİZİM SKOR' || field === 'REYTİNG';
+            const isScoreCell = field === 'BİZİM SKOR' || field === 'REYTİNG' || field === 'KOŞU SÜRESİ';
             const badge = document.createElement('span');
             badge.textContent = scoreText;
             badge.style.display = 'flex';
@@ -5780,6 +5888,9 @@ else:
     }
     """)
 
+    gb.configure_column("KOŞU SÜRESİ", width=112, minWidth=105, maxWidth=120, resizable=False,
+                        cellRenderer=_score_circle_renderer,
+                        cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0'};}"))
     gb.configure_column("BİZİM SKOR", width=120, minWidth=110, cellRenderer=_score_circle_renderer,
                         cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0'};}"))
     gb.configure_column("REYTİNG", width=120, minWidth=110, cellRenderer=_score_circle_renderer,
