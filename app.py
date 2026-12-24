@@ -1236,16 +1236,16 @@ def calculate_projected_race_time(
     if not isinstance(last, dict) or not isinstance(target_race, dict):
         return "—"
 
-    # SON KOŞU sütunu dereceyi _rating_row_value/_history_value ile okuyor.
-    # KOŞU SÜRESİ de aynı kaydı ve aynı iç içe alan çözümleyicisini kullanmalı.
-    # Böylece tabloda görünen derece ile hesaplamaya giren derece farklı olmaz.
-    last_time_value = _rating_row_value(last, [
+    # SON KOŞU sütunuyla aynı _last_race kaydını ve aynı derin alan
+    # okuyucusunu kullan. TJK bazı yarış alanlarını result/race/data
+    # nesnelerinin içine yerleştirdiğinden doğrudan .get() yeterli değildir.
+    last_time = _race_time_seconds(_rating_row_value(last, [
         "time", "derece", "Derece", "DERECE", "finishTime",
         "finish_time", "resultTime", "süre", "Sure"
-    ])
-    last_time = _race_time_seconds(last_time_value)
+    ]))
     last_distance = _race_numeric_value(_rating_row_value(last, [
-        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF", "Msf."
+        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF", "Msf.",
+        "distanceMeters", "distance_meters"
     ]))
     target_meta = target_race.get("meta") if isinstance(target_race.get("meta"), dict) else {}
     today_distance_value = _first_value(target_race, [
@@ -1288,7 +1288,7 @@ def calculate_projected_race_time(
             "track", "pistTuru", "pistAdi", "pist_adi", "PISTADI_TR",
             "zemin", "zeminTuru", "zemin_turu"
         ]),
-        _first_value(last_meta, ["surface", "pist", "Pist", "PIST", "zemin"])
+        _rating_row_value(last_meta, ["surface", "pist", "Pist", "PIST", "zemin"])
     )
     today_surface = _race_surface_kind(
         _first_value(target_race, [
@@ -1740,32 +1740,16 @@ def enrich_race_horses(
             for row in item["_history"]:
                 if not isinstance(row, dict):
                     continue
-                _date_text = row.get("date") or row.get("tarih") or row.get("Tarih")
+                _row_dt = _rating_row_date(row)
                 _time_value = _rating_row_value(row, [
                     "time", "derece", "Derece", "DERECE", "finishTime",
                     "finish_time", "resultTime", "süre", "Sure"
                 ])
-                if not _date_text or not _time_value:
+                if _row_dt is None or _time_value in (None, "", [], {}):
                     continue
-
-                _row_dt = None
-                _rs = str(_date_text).strip()
-                for _fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d"):
-                    try:
-                        _row_dt = datetime.strptime(_rs[:10], _fmt).date()
-                        break
-                    except Exception:
-                        pass
-
-                # Tarih çözülemiyorsa bugünkü/son yarış olduğu varsayılıp
-                # SON KOŞU sütununa alınmaz.
-                if _row_dt is None:
-                    continue
-
-                # KRİTİK KURAL: aynı gün ve sonrası kesinlikle dışarıda.
+                # Hedef gün ve sonrası hiçbir koşulda SON KOŞU olamaz.
                 if _target_dt is not None and _row_dt >= _target_dt:
                     continue
-
                 _eligible_last.append((_row_dt, row))
 
             if _eligible_last:
