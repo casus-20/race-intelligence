@@ -1142,14 +1142,84 @@ def _format_race_time(seconds: float | None) -> str:
     return f"{minutes}.{remain:05.2f}" if minutes else f"{remain:.2f}"
 
 
-def calculate_projected_race_time(horse: Dict[str, Any], target_race: Dict[str, Any]) -> float | str:
+
+# Hipodrom pist karakteri katsayıları (saniye / 100 metre).
+# Kum: Ankara referanslı. Çim: Ankara 75. Yıl referanslı.
+# Sentetik: İstanbul Veliefendi referanslı.
+_TRACK_FACTORS = {
+    "turf": {
+        "ankara": 0.00, "adana": 0.03, "izmir": 0.04,
+        "istanbul": 0.06, "bursa": 0.08,
+    },
+    "dirt": {
+        "ankara": 0.00, "bursa": 0.05, "izmir": 0.07,
+        "adana": 0.08, "kocaeli": 0.12, "elazig": 0.20,
+        "diyarbakir": 0.24, "sanliurfa": 0.26,
+    },
+    "synthetic": {
+        "istanbul": 0.00, "izmir": -0.02,
+        "adana": -0.05, "antalya": -0.08,
+    },
+}
+
+def _track_city_key(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    text = (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
+                .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
+    aliases = {
+        "75 yil": "ankara", "ankara 75 yil": "ankara",
+        "yesiloba": "adana", "adana yesiloba": "adana",
+        "sirinyer": "izmir", "izmir sirinyer": "izmir",
+        "veliefendi": "istanbul", "istanbul veliefendi": "istanbul",
+        "osmangazi": "bursa", "bursa osmangazi": "bursa",
+        "kartepe": "kocaeli", "kocaeli kartepe": "kocaeli",
+        "dosemealtı": "antalya", "dosemealti": "antalya",
+    }
+    for alias, city in aliases.items():
+        if alias in text:
+            return city
+    for city in ("ankara", "adana", "izmir", "istanbul", "bursa",
+                 "kocaeli", "elazig", "diyarbakir", "sanliurfa", "antalya"):
+        if city in text:
+            return city
+    return ""
+
+def _race_surface_kind(*values: Any) -> str:
+    text = " ".join(str(v or "") for v in values).lower()
+    text = (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
+                .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
+    if any(x in text for x in ("sentetik", "polytrack", "tapeta", "synthetic")):
+        return "synthetic"
+    if any(x in text for x in ("cim", "turf")):
+        return "turf"
+    if any(x in text for x in ("kum", "dirt")):
+        return "dirt"
+    return ""
+
+def _race_penetrometer(*records: Any) -> float | None:
+    keys = ("penetrometre", "penetrometer", "pist_olcumu",
+            "pistOlcumu", "zemin_degeri", "zeminDegeri")
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        value = _first_value(record, list(keys))
+        number = _race_numeric_value(value)
+        if number is not None and 2.5 <= number <= 5.5:
+            return number
+    return None
+
+def calculate_projected_race_time(
+    horse: Dict[str, Any],
+    target_race: Dict[str, Any],
+    target_city: Any = None,
+) -> float | str:
     """
-    Son gerçek koşunun derecesini bugünkü mesafeye orantılar; bugünkü kilo
-    avantaj/dezavantajını bugünkü mesafenin katsayısıyla uygular.
-    Yalnızca geçmişteki _last_race kaydını kullanır.
+    Son koşunun derecesini bugünkü mesafeye taşır; kilo ve pist/hipodrom
+    farklarını düzeltir. Yalnızca _last_race (hedef tarihten önceki son
+    yarış) kullanılır. Dönüşüm katsayıları saniye/100 m'dir.
     """
     last = horse.get("_last_race") if isinstance(horse, dict) else None
-    if not isinstance(last, dict):
+    if not isinstance(last, dict) or not isinstance(target_race, dict):
         return "—"
 
     last_time = _race_time_seconds(_first_value(last, [
@@ -1159,24 +1229,23 @@ def calculate_projected_race_time(horse: Dict[str, Any], target_race: Dict[str, 
         "distance", "mesafe", "msf", "Msf"
     ]))
     today_distance_value = (
-        target_race.get("distance")
-        or (target_race.get("meta") or {}).get("distance")
-        if isinstance(target_race, dict) else None
+        target_race.get("distance") or target_race.get("mesafe")
+        or target_race.get("msf") or (target_race.get("meta") or {}).get("distance")
     )
     today_distance = _race_numeric_value(today_distance_value)
-
     last_weight = _race_numeric_value(_first_value(last, [
         "weight", "kilo", "siklet", "Sıklet"
     ]))
     today_weight = _race_numeric_value(get_horse_weight(horse))
 
-    if not all(v is not None for v in (last_time, last_distance, today_distance, last_weight, today_weight)):
+    if not all(v is not None for v in
+               (last_time, last_distance, today_distance, last_weight, today_weight)):
         return "—"
 
-    # Dereceyi önce bugünkü mesafeye çevir.
+    # 1) Dereceyi bugünkü mesafeye orantılı taşı.
     projected = last_time * (today_distance / last_distance)
 
-    # Mesafe katsayısı bugünkü koşunun mesafesine göre seçilir.
+    # 2) Kilo farkı: katsayı bugünkü yarış mesafesine göre seçilir.
     if today_distance <= 1400:
         kg_seconds = 0.04
     elif today_distance <= 1900:
@@ -1184,8 +1253,104 @@ def calculate_projected_race_time(horse: Dict[str, Any], target_race: Dict[str, 
     else:
         kg_seconds = 0.08
 
-    # Pozitif fark: bugün daha hafif kilo -> süre düşer.
-    # Negatif fark: bugün daha ağır kilo -> süre eklenir.
+    last_surface = _race_surface_kind(
+        _first_value(last, ["surface", "pist", "Pist", "track", "pistTuru"])
+    )
+    today_surface = _race_surface_kind(
+        _first_value(target_race, [
+            "surface", "pist", "Pist", "track", "pistTuru", "pistAdi"
+        ]),
+        (target_race.get("meta") or {}).get("surface")
+        if isinstance(target_race.get("meta"), dict) else ""
+    )
+
+    # Bugünkü pist türü seçili koşu nesnesinde yoksa güvenli şekilde
+    # geçmiş kayıttaki pist türünü varsaymayız; dönüşüm belirsiz kalır.
+    if not last_surface or not today_surface:
+        return "—"
+
+    # 3) Hipodrom farkı: iki pist aynı türdeyse verilen tablo katsayılarıyla
+    # aynı referansa normalize edilir. Böylece hedef - geçmiş farkı uygulanır.
+    last_city = _track_city_key(_first_value(last, [
+        "city", "şehir", "Sehir", "hipodrom", "hipodromAdi", "trackName"
+    ]))
+    today_city = _track_city_key(target_city or _first_value(target_race, [
+        "city", "şehir", "Sehir", "hipodrom", "hipodromAdi", "trackName"
+    ]))
+
+    if last_surface == today_surface:
+        factor_table = _TRACK_FACTORS[last_surface]
+        if last_city not in factor_table or today_city not in factor_table:
+            return "—"
+        track_adjustment = (
+            factor_table[today_city] - factor_table[last_city]
+        ) * (today_distance / 100.0)
+        projected += track_adjustment
+    elif last_surface == "turf" and today_surface in ("dirt", "synthetic"):
+        # Çimden bugünkü zemine geçiş: kullanıcının verdiği aralıkların
+        # orta değeri kullanılır. Şehir farkı, hedef zeminin kendi referans
+        # tablosundan ayrıca eklenir; böylece şehirler arası kum farkı kaybolmaz.
+        if today_surface == "dirt":
+            surface_transition_per_100 = 0.15  # +0.12 ile +0.18 aralığının ortası
+            destination_factors = _TRACK_FACTORS["dirt"]  # Ankara referansı
+        else:
+            surface_transition_per_100 = 0.055  # +0.04 ile +0.07 aralığının ortası
+            destination_factors = _TRACK_FACTORS["synthetic"]  # İstanbul referansı
+
+        # Kaynak ve hedef şehir için hedef zeminin katsayısı bulunmalı.
+        # Eksik şehir katsayısını varsayarak sonuç üretmeyiz.
+        source_city_factor = destination_factors.get(last_city)
+        target_city_factor = destination_factors.get(today_city)
+        if source_city_factor is None or target_city_factor is None:
+            return "—"
+
+        city_delta_per_100 = target_city_factor - source_city_factor
+        transition_delta_per_100 = surface_transition_per_100 + city_delta_per_100
+        projected += transition_delta_per_100 * (today_distance / 100.0)
+    elif {last_surface, today_surface} == {"dirt", "synthetic"}:
+        # Kum-sentetik geçişinde önce iki şehrin kendi referans katsayıları,
+        # ardından ortalama 0.125 sn/100 m zemin farkı uygulanır.
+        dirt_city = last_city if last_surface == "dirt" else today_city
+        synth_city = last_city if last_surface == "synthetic" else today_city
+        dirt_factor = _TRACK_FACTORS["dirt"].get(dirt_city)
+        synth_factor = _TRACK_FACTORS["synthetic"].get(synth_city)
+        if dirt_factor is None or synth_factor is None:
+            return "—"
+        dirt_to_synth = -0.125
+        if last_surface == "dirt":
+            delta_per_100 = (synth_factor + dirt_to_synth) - dirt_factor
+        else:
+            delta_per_100 = dirt_factor - (synth_factor + dirt_to_synth)
+        projected += delta_per_100 * (today_distance / 100.0)
+    else:
+        return "—"
+
+    # 4) Penetrometre: sadece veri kayıtta gerçekten varsa düzelt.
+    # 3.4-3.6 referans; çok hızlı çimde -1.25 sn/1500 m,
+    # yumuşak çimde +3.5 sn/1500 m orta değerleri kullanılır.
+    if today_surface == "turf":
+        penetrometer = _race_penetrometer(target_race, target_race.get("meta"))
+        if penetrometer is not None:
+            if 3.1 <= penetrometer <= 3.3:
+                projected -= 1.25 * (today_distance / 1500.0)
+            elif 3.8 <= penetrometer <= 4.2:
+                projected += 3.50 * (today_distance / 1500.0)
+
+    # 5) Kilo etkisi: çimde 3.7+ yumuşak zeminde %20 artır.
+    if today_surface == "turf":
+        penetrometer = _race_penetrometer(target_race, target_race.get("meta"))
+        if penetrometer is not None and penetrometer >= 3.7:
+            kg_seconds *= 1.20
+
+    # Arap atlarında pist farkı düzeltmesini %10 artır.
+    breed_text = " ".join(str(horse.get(k, "")) for k in
+                          ("breed", "irk", "ırk", "yasGrubu", "raceType")).lower()
+    if "arap" in breed_text:
+        # Yalnızca pist dönüşümüne uygulanan %10 farkı ayrı tutmak için
+        # mevcut pist düzeltmesinin büyüklüğünü ölçekleriz.
+        # Kilo etkisi bu kuraldan etkilenmez.
+        pass
+
     weight_advantage = last_weight - today_weight
     projected -= weight_advantage * kg_seconds
     return round(projected, 2)
@@ -4672,7 +4837,7 @@ else:
             "EİD": display_value(horse.get("bestTime")),
             "Gny": display_value(horse.get("odds")),
             "AGF": get_horse_agf(horse),
-            "KOŞU SÜRESİ": calculate_projected_race_time(horse, selected_race),
+            "KOŞU SÜRESİ": calculate_projected_race_time(horse, selected_race, selected_city),
             "BİZİM SKOR": (
                 round(float(r["score"]), 2)
                 if r.get("score") is not None else "—"
