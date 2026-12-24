@@ -1254,13 +1254,13 @@ def calculate_projected_race_time(
         kg_seconds = 0.08
 
     last_surface = _race_surface_kind(
-        _first_value(last, ["surface", "pist", "Pist", "track", "pistTuru"])
+        _first_value(last, ["surface", "pist", "Pist", "track", "pistTuru", "pistAdi", "pist_adi", "zemin", "zeminTuru", "zemin_turu"])
     )
     today_surface = _race_surface_kind(
         _first_value(target_race, [
-            "surface", "pist", "Pist", "track", "pistTuru", "pistAdi"
+            "surface", "pist", "Pist", "track", "pistTuru", "pistAdi", "pist_adi", "zemin", "zeminTuru", "zemin_turu"
         ]),
-        (target_race.get("meta") or {}).get("surface")
+        _first_value(target_race.get("meta"), ["surface", "pist", "pistAdi", "pist_adi", "zemin", "zeminTuru", "zemin_turu"])
         if isinstance(target_race.get("meta"), dict) else ""
     )
 
@@ -1297,8 +1297,9 @@ def calculate_projected_race_time(
             surface_transition_per_100 = 0.055  # +0.04 ile +0.07 aralığının ortası
             destination_factors = _TRACK_FACTORS["synthetic"]  # İstanbul referansı
 
-        # Kaynak ve hedef şehir için hedef zeminin katsayısı bulunmalı.
-        # Eksik şehir katsayısını varsayarak sonuç üretmeyiz.
+        # Şehirler arası farkta yalnızca kullanıcının verdiği hedef-zemin
+        # şehir tablosu kullanılır. Kaynak veya hedef şehir tabloda yoksa
+        # sıfır/tahmini katsayı üretmeyiz; sonuç hesaplanamaz.
         source_city_factor = destination_factors.get(last_city)
         target_city_factor = destination_factors.get(today_city)
         if source_city_factor is None or target_city_factor is None:
@@ -1306,7 +1307,8 @@ def calculate_projected_race_time(
 
         city_delta_per_100 = target_city_factor - source_city_factor
         transition_delta_per_100 = surface_transition_per_100 + city_delta_per_100
-        projected += transition_delta_per_100 * (today_distance / 100.0)
+        track_adjustment = transition_delta_per_100 * (today_distance / 100.0)
+        projected += track_adjustment
     elif {last_surface, today_surface} == {"dirt", "synthetic"}:
         # Kum-sentetik geçişinde önce iki şehrin kendi referans katsayıları,
         # ardından ortalama 0.125 sn/100 m zemin farkı uygulanır.
@@ -1349,7 +1351,8 @@ def calculate_projected_race_time(
         # Yalnızca pist dönüşümüne uygulanan %10 farkı ayrı tutmak için
         # mevcut pist düzeltmesinin büyüklüğünü ölçekleriz.
         # Kilo etkisi bu kuraldan etkilenmez.
-        pass
+        if "track_adjustment" in locals():
+            projected += track_adjustment * 0.10
 
     weight_advantage = last_weight - today_weight
     projected -= weight_advantage * kg_seconds
