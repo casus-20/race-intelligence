@@ -603,7 +603,9 @@ with btn2:
     # Callback yerine tıklama sonucunu doğrudan state'e yazıyoruz.
     # Böylece Streamlit rerun sırasında gerçek analiz isteği kaybolmaz.
     if _real_clicked:
-        _request_manual_analysis()
+        st.session_state["analysis_mode"] = "Gerçek veri"
+        st.session_state["real_analysis_requested"] = True
+        st.session_state["real_analysis_done"] = False
 with btn3:
     st.button(
         "🔄 MANUEL YENİDEN ANALİZ",
@@ -1088,200 +1090,313 @@ def get_horse_weight(
     )
     return f"{base}\n{extra}" if extra else base
 
-# ============================================================
-# KOŞU SÜRESİ — SON YARIŞTAN BUGÜNKÜ KOŞUYA PROJEKSİYON
-# ============================================================
-
-_KOSU_TRACK_FACTORS = {
-    "cim": {"ankara": 0.00, "adana": 0.03, "izmir": 0.04, "istanbul": 0.06, "bursa": 0.08},
-    "kum": {"ankara": 0.00, "bursa": 0.05, "izmir": 0.07, "adana": 0.08,
-            "kocaeli": 0.12, "elazig": 0.20, "diyarbakir": 0.24, "sanliurfa": 0.26},
-    "sentetik": {"istanbul": 0.00, "izmir": -0.02, "adana": -0.05, "antalya": -0.08},
-}
 
 
-def _kosu_norm(value: Any) -> str:
-    text = str(value or "").strip().lower()
-    return (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
-                .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
-
-
-def _kosu_surface(value: Any) -> str:
-    text = _kosu_norm(value)
-    if "sentetik" in text or "polytrack" in text or "fiber" in text:
-        return "sentetik"
-    if "cim" in text or "grass" in text or "turf" in text:
-        return "cim"
-    if "kum" in text or "dirt" in text:
-        return "kum"
-    return ""
-
-
-def _kosu_city(value: Any) -> str:
-    text = _kosu_norm(value)
-    aliases = {
-        "ankara": "ankara", "adana": "adana", "izmir": "izmir",
-        "istanbul": "istanbul", "bursa": "bursa", "kocaeli": "kocaeli",
-        "elazig": "elazig", "diyarbakir": "diyarbakir",
-        "sanliurfa": "sanliurfa", "antalya": "antalya",
-    }
-    for alias, city in aliases.items():
-        if alias in text:
-            return city
-    return ""
-
-
-def _kosu_number(value: Any) -> float | None:
+def _race_numeric_value(value: Any) -> float | None:
+    """Mesafe/kilo alanlarından güvenilir sayısal değeri çıkarır."""
     if value in (None, "", "-", "—"):
         return None
-    match = re.search(r"\d+(?:[.,]\d+)?", str(value).replace(",", "."))
+    text = str(value).strip().replace(",", ".")
+    match = re.search(r"\d+(?:\.\d+)?", text)
     if not match:
         return None
     try:
-        result = float(match.group(0))
+        number = float(match.group(0))
+        return number if number > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _race_time_seconds(value: Any) -> float | None:
+    """TJK 1.22.12 / 1:22.12 / 82.12 derece biçimlerini saniyeye çevirir."""
+    if value in (None, "", "-", "—"):
+        return None
+    text = str(value).strip().replace(",", ".")
+    # TJK'nın yaygın dakika.saniye.salise gösterimi: 1.22.12
+    match = re.fullmatch(r"(\d+)[.:](\d{1,2})[.:](\d{1,2})", text)
+    if match:
+        minutes, seconds, hundredths = map(int, match.groups())
+        if seconds >= 60 or hundredths >= 100:
+            return None
+        return minutes * 60.0 + seconds + hundredths / 100.0
+    # Dakika:saniye.salise
+    match = re.fullmatch(r"(\d+):(\d{1,2})\.(\d{1,2})", text)
+    if match:
+        minutes, seconds, hundredths = map(int, match.groups())
+        if seconds >= 60 or hundredths >= 100:
+            return None
+        return minutes * 60.0 + seconds + hundredths / 100.0
+    # Saniye cinsinden ondalıklı derece: 82.12
+    try:
+        result = float(text)
         return result if result > 0 else None
     except (TypeError, ValueError):
         return None
 
 
-def _kosu_time_seconds(value: Any) -> float | None:
-    if value in (None, "", "-", "—"):
-        return None
-    text = str(value).strip().replace(",", ".")
-    match = re.fullmatch(r"(\d+)[.:](\d{1,2})[.:](\d{1,2})", text)
-    if match:
-        minute, second, hundredth = map(int, match.groups())
-        if second >= 60 or hundredth >= 100:
-            return None
-        return minute * 60 + second + hundredth / 100
-    match = re.fullmatch(r"(\d+):(\d{1,2})\.(\d{1,2})", text)
-    if match:
-        minute, second, hundredth = map(int, match.groups())
-        if second >= 60 or hundredth >= 100:
-            return None
-        return minute * 60 + second + hundredth / 100
-    try:
-        number = float(text)
-        return number if number > 0 else None
-    except ValueError:
-        return None
+def _format_race_time(seconds: float | None) -> str:
+    if seconds is None or not math.isfinite(seconds) or seconds <= 0:
+        return "—"
+    minutes = int(seconds // 60)
+    remain = seconds - minutes * 60
+    return f"{minutes}.{remain:05.2f}" if minutes else f"{remain:.2f}"
 
 
-def _kosu_format_time(seconds: float) -> str:
-    total_hundredths = int(round(seconds * 100))
-    minute, remainder = divmod(total_hundredths, 6000)
-    second, hundredth = divmod(remainder, 100)
-    return f"{minute}.{second:02d}.{hundredth:02d}"
 
+# Hipodrom pist karakteri katsayıları (saniye / 100 metre).
+# Kum: Ankara referanslı. Çim: Ankara 75. Yıl referanslı.
+# Sentetik: İstanbul Veliefendi referanslı.
+_TRACK_FACTORS = {
+    "turf": {
+        "ankara": 0.00, "adana": 0.03, "izmir": 0.04,
+        "istanbul": 0.06, "bursa": 0.08,
+    },
+    "dirt": {
+        "ankara": 0.00, "bursa": 0.05, "izmir": 0.07,
+        "adana": 0.08, "kocaeli": 0.12, "elazig": 0.20,
+        "diyarbakir": 0.24, "sanliurfa": 0.26,
+    },
+    "synthetic": {
+        "istanbul": 0.00, "izmir": -0.02,
+        "adana": -0.05, "antalya": -0.08,
+    },
+}
 
-def calculate_projected_race_time(horse: Dict[str, Any], target_race: Dict[str, Any],
-                                  target_city: str, target_date: Any = None) -> str:
-    """Manuel/gerçek analizde zaten alınmış TJK geçmişinden hedef dereceyi hesaplar."""
-    if not isinstance(horse, dict) or not isinstance(target_race, dict):
+def _track_city_key(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    text = (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
+                .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
+    aliases = {
+        "75 yil": "ankara", "ankara 75 yil": "ankara",
+        "yesiloba": "adana", "adana yesiloba": "adana",
+        "sirinyer": "izmir", "izmir sirinyer": "izmir",
+        "veliefendi": "istanbul", "istanbul veliefendi": "istanbul",
+        "osmangazi": "bursa", "bursa osmangazi": "bursa",
+        "kartepe": "kocaeli", "kocaeli kartepe": "kocaeli",
+        "dosemealtı": "antalya", "dosemealti": "antalya",
+    }
+    for alias, city in aliases.items():
+        if alias in text:
+            return city
+    for city in ("ankara", "adana", "izmir", "istanbul", "bursa",
+                 "kocaeli", "elazig", "diyarbakir", "sanliurfa", "antalya"):
+        if city in text:
+            return city
+    return ""
+
+def _race_surface_kind(*values: Any) -> str:
+    text = " ".join(str(v or "") for v in values).lower()
+    text = (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
+                .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
+    if any(x in text for x in ("sentetik", "polytrack", "tapeta", "synthetic")):
+        return "synthetic"
+    if any(x in text for x in ("cim", "turf")):
+        return "turf"
+    if any(x in text for x in ("kum", "dirt")):
+        return "dirt"
+    return ""
+
+def _race_penetrometer(*records: Any) -> float | None:
+    keys = ("penetrometre", "penetrometer", "pist_olcumu",
+            "pistOlcumu", "zemin_degeri", "zeminDegeri")
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        value = _first_value(record, list(keys))
+        number = _race_numeric_value(value)
+        if number is not None and 2.5 <= number <= 5.5:
+            return number
+    return None
+
+def calculate_projected_race_time(
+    horse: Dict[str, Any],
+    target_race: Dict[str, Any],
+    target_city: Any = None,
+) -> float | str:
+    """
+    Son koşunun derecesini bugünkü mesafeye taşır; kilo ve pist/hipodrom
+    farklarını düzeltir. Yalnızca _last_race (hedef tarihten önceki son
+    yarış) kullanılır. Dönüşüm katsayıları saniye/100 m'dir.
+    """
+    last = horse.get("_last_race") if isinstance(horse, dict) else None
+    if not isinstance(last, dict) or not isinstance(target_race, dict):
         return "—"
 
-    def pick(obj, keys):
-        if not isinstance(obj, dict):
-            return None
-        for key in keys:
-            value = obj.get(key)
-            if value not in (None, "", "-", "—"):
-                return value
-        return None
+    last_time = _race_time_seconds(_first_value(last, [
+        "time", "derece", "Derece", "DERECE", "finishTime",
+        "finish_time", "resultTime", "süre", "Sure"
+    ]))
+    last_distance = _race_numeric_value(_first_value(last, [
+        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF", "Msf."
+    ]))
+    target_meta = target_race.get("meta") if isinstance(target_race.get("meta"), dict) else {}
+    today_distance_value = _first_value(target_race, [
+        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF", "DISTANCE"
+    ]) or _first_value(target_meta, [
+        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF"
+    ])
+    today_distance = _race_numeric_value(today_distance_value)
+    last_weight = _race_numeric_value(_first_value(last, [
+        "weight", "Weight", "WEIGHT", "kilo", "Kilo", "KILO",
+        "siklet", "Siklet", "Sıklet", "SIKLET", "carriedWeight", "carried_weight"
+    ]))
+    today_weight_value = get_horse_weight(horse)
+    if today_weight_value in (None, "", "-", "—"):
+        today_weight_value = _first_value(horse, [
+            "weight", "Weight", "WEIGHT", "kilo", "Kilo", "KILO",
+            "siklet", "Siklet", "Sıklet", "SIKLET"
+        ])
+    today_weight = _race_numeric_value(today_weight_value)
 
-    # Önce enrich aşamasında seçilmiş son yarış; yoksa aynı gerçek _history
-    # listesinden hedef tarihten önceki en yeni dereceyi kendimiz seç.
-    last = horse.get("_last_race")
-    if not isinstance(last, dict):
-        history = horse.get("_history") or []
-        target_dt = None
-        try:
-            if isinstance(target_date, datetime): target_dt = target_date.date()
-            elif isinstance(target_date, date): target_dt = target_date
-            elif target_date:
-                ts = str(target_date).strip()[:10]
-                for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d"):
-                    try: target_dt = datetime.strptime(ts, fmt).date(); break
-                    except ValueError: pass
-        except Exception:
-            target_dt = None
-        eligible = []
-        for row in history:
-            if not isinstance(row, dict): continue
-            raw_date = pick(row, ["date", "tarih", "Tarih", "Date"])
-            raw_time = pick(row, ["time", "derece", "Derece", "finishTime", "süre", "Sure"])
-            if not raw_date or not raw_time: continue
-            row_dt = None
-            for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d"):
-                try: row_dt = datetime.strptime(str(raw_date).strip()[:10], fmt).date(); break
-                except ValueError: pass
-            if row_dt is None or (target_dt and row_dt >= target_dt): continue
-            if _kosu_time_seconds(raw_time) is not None:
-                eligible.append((row_dt, row))
-        if eligible:
-            last = max(eligible, key=lambda x: x[0])[1]
-    if not isinstance(last, dict):
+    if not all(v is not None for v in
+               (last_time, last_distance, today_distance, last_weight, today_weight)):
         return "—"
 
-    last_time = _kosu_time_seconds(pick(last, ["time", "derece", "Derece", "finishTime", "süre", "Sure"]))
-    last_distance = _kosu_number(pick(last, ["distance", "mesafe", "Msf", "msf", "Msf."]))
-    meta = target_race.get("meta") if isinstance(target_race.get("meta"), dict) else {}
-    target_distance = _kosu_number(pick(target_race, ["distance", "mesafe", "Msf", "msf"]) or pick(meta, ["distance", "mesafe", "Msf"]))
-    last_weight = _kosu_number(pick(last, ["weight", "kilo", "Kilo", "siklet", "Sıklet", "tasidigiKilo"]))
-    target_weight = _kosu_number(pick(horse, ["weight", "siklet", "Sıklet", "kilo", "Kilo", "tasidigiKilo", "carriedWeight", "weightToday"]))
-    if None in (last_time, last_distance, target_distance, last_weight, target_weight) or last_distance <= 0:
+    # 1) Dereceyi bugünkü mesafeye orantılı taşı.
+    projected = last_time * (today_distance / last_distance)
+
+    # 2) Kilo farkı: katsayı bugünkü yarış mesafesine göre seçilir.
+    if today_distance <= 1400:
+        kg_seconds = 0.04
+    elif today_distance <= 1900:
+        kg_seconds = 0.06
+    else:
+        kg_seconds = 0.08
+
+    last_meta = last.get("meta") if isinstance(last.get("meta"), dict) else {}
+    last_surface = _race_surface_kind(
+        _first_value(last, [
+            "surface", "Surface", "SURFACE", "pist", "Pist", "PIST", "PİST",
+            "track", "pistTuru", "pistAdi", "pist_adi", "PISTADI_TR",
+            "zemin", "zeminTuru", "zemin_turu"
+        ]),
+        _first_value(last_meta, ["surface", "pist", "Pist", "PIST", "zemin"])
+    )
+    today_surface = _race_surface_kind(
+        _first_value(target_race, [
+            "surface", "Surface", "SURFACE", "pist", "Pist", "PIST", "PİST",
+            "track", "pistTuru", "pistAdi", "pist_adi", "PISTADI_TR",
+            "zemin", "zeminTuru", "zemin_turu"
+        ]),
+        _first_value(target_meta, [
+            "surface", "Surface", "SURFACE", "pist", "Pist", "PIST", "PİST",
+            "pistAdi", "pist_adi", "PISTADI_TR", "zemin", "zeminTuru", "zemin_turu"
+        ])
+    )
+
+    # Bugünkü pist türü seçili koşu nesnesinde yoksa güvenli şekilde
+    # geçmiş kayıttaki pist türünü varsaymayız; dönüşüm belirsiz kalır.
+    if not last_surface or not today_surface:
         return "—"
 
-    projected = last_time * (target_distance / last_distance)
-    last_surface = _kosu_surface(pick(last, ["surface", "pist", "Pist", "track", "zemin", "Surface"]))
-    target_surface = _kosu_surface(pick(target_race, ["surface", "pist", "Pist", "track", "zemin", "Surface"]) or pick(meta, ["surface", "pist", "Pist"]))
-    last_city = _kosu_city(pick(last, ["city", "şehir", "sehir", "hipodrom", "Hipodrom", "Hipo"]))
-    today_city = _kosu_city(target_city)
-    if not last_surface or not target_surface:
-        return "—"
+    # 3) Hipodrom farkı: iki pist aynı türdeyse verilen tablo katsayılarıyla
+    # aynı referansa normalize edilir. Böylece hedef - geçmiş farkı uygulanır.
+    last_city = _track_city_key(_first_value(last, [
+        "city", "City", "CITY", "şehir", "Sehir", "Şehir",
+        "hipodrom", "Hipodrom", "Hipo", "hipodromAdi", "trackName"
+    ]))
+    today_city = _track_city_key(target_city or _first_value(target_race, [
+        "city", "City", "CITY", "şehir", "Sehir", "Şehir",
+        "hipodrom", "Hipodrom", "Hipo", "hipodromAdi", "trackName"
+    ]))
 
-    track_adjustment = 0.0
-    if last_surface == target_surface:
-        if last_city and today_city and last_city != today_city:
-            factors = _KOSU_TRACK_FACTORS.get(target_surface, {})
-            if last_city not in factors or today_city not in factors: return "—"
-            track_adjustment = (factors[today_city] - factors[last_city]) * target_distance / 100.0
-    elif {last_surface, target_surface} == {"kum", "sentetik"}:
-        track_adjustment = (-0.125 if target_surface == "sentetik" else 0.125) * target_distance / 100.0
-    elif {last_surface, target_surface} == {"cim", "kum"}:
-        if last_city and today_city and last_city != today_city: return "—"
-        if 1200 <= target_distance <= 1400: delta = 1.85
-        elif 1500 <= target_distance <= 1900: delta = 2.50
-        elif target_distance >= 2000: delta = 3.15
-        else: return "—"
-        track_adjustment = delta if target_surface == "kum" else -delta
-    elif {last_surface, target_surface} == {"cim", "sentetik"}:
-        if last_city and today_city and last_city != today_city: return "—"
-        delta = 0.055 * target_distance / 100.0
-        track_adjustment = delta if target_surface == "sentetik" else -delta
+    if last_surface == today_surface:
+        # Aynı hipodrom ve aynı pist türünde pist düzeltmesi sıfırdır.
+        # Antalya gibi ilgili referans katsayı tablosunda bulunmayan
+        # hipodromlarda da bu durum geçerlidir; tablo araması nedeniyle
+        # geçerli süreyi gereksiz yere "—" yapmayız.
+        if last_city and today_city and last_city == today_city:
+            track_adjustment = 0.0
+        else:
+            factor_table = _TRACK_FACTORS[last_surface]
+            if last_city not in factor_table or today_city not in factor_table:
+                return "—"
+            track_adjustment = (
+                factor_table[today_city] - factor_table[last_city]
+            ) * (today_distance / 100.0)
+        projected += track_adjustment
+    elif last_surface == "turf" and today_surface in ("dirt", "synthetic"):
+        # Çimden bugünkü zemine geçiş: kullanıcının verdiği aralıkların
+        # orta değeri kullanılır. Şehir farkı, hedef zeminin kendi referans
+        # tablosundan ayrıca eklenir; böylece şehirler arası kum farkı kaybolmaz.
+        if today_surface == "dirt":
+            surface_transition_per_100 = 0.15  # +0.12 ile +0.18 aralığının ortası
+            destination_factors = _TRACK_FACTORS["dirt"]  # Ankara referansı
+        else:
+            surface_transition_per_100 = 0.055  # +0.04 ile +0.07 aralığının ortası
+            destination_factors = _TRACK_FACTORS["synthetic"]  # İstanbul referansı
+
+        # Şehirler arası farkta yalnızca kullanıcının verdiği hedef-zemin
+        # şehir tablosu kullanılır. Kaynak veya hedef şehir tabloda yoksa
+        # sıfır/tahmini katsayı üretmeyiz; sonuç hesaplanamaz.
+        source_city_factor = destination_factors.get(last_city)
+        target_city_factor = destination_factors.get(today_city)
+
+        # Zemin dönüşüm katsayısı tek başına da hesaplanabilir. Şehir farkı
+        # yalnızca her iki şehir de kullanıcının verdiği ilgili tabloda varsa
+        # eklenir. Tabloda olmayan şehre 0.00 veya başka bir değer atanmaz.
+        city_delta_per_100 = 0.0
+        if source_city_factor is not None and target_city_factor is not None:
+            city_delta_per_100 = target_city_factor - source_city_factor
+
+        transition_delta_per_100 = surface_transition_per_100 + city_delta_per_100
+        track_adjustment = transition_delta_per_100 * (today_distance / 100.0)
+        projected += track_adjustment
+    elif {last_surface, today_surface} == {"dirt", "synthetic"}:
+        # Kum-sentetik geçişinde önce iki şehrin kendi referans katsayıları,
+        # ardından ortalama 0.125 sn/100 m zemin farkı uygulanır.
+        dirt_city = last_city if last_surface == "dirt" else today_city
+        synth_city = last_city if last_surface == "synthetic" else today_city
+        dirt_factor = _TRACK_FACTORS["dirt"].get(dirt_city)
+        synth_factor = _TRACK_FACTORS["synthetic"].get(synth_city)
+        dirt_to_synth = -0.125
+
+        # Temel kum-sentetik dönüşümü kullanıcının verdiği 0.125 sn/100 m
+        # ortalamasıdır. Şehir farkı yalnızca iki şehir de kendi tablolarında
+        # mevcutsa eklenir; eksik şehir için katsayı uydurulmaz.
+        if last_surface == "dirt":
+            delta_per_100 = dirt_to_synth
+            if dirt_factor is not None and synth_factor is not None:
+                delta_per_100 += synth_factor - dirt_factor
+        else:
+            delta_per_100 = -dirt_to_synth
+            if dirt_factor is not None and synth_factor is not None:
+                delta_per_100 += dirt_factor - synth_factor
+        track_adjustment = delta_per_100 * (today_distance / 100.0)
+        projected += track_adjustment
     else:
         return "—"
 
-    breed_text = " ".join(str(horse.get(k, "")) for k in ("breed", "irk", "ırk", "cins", "cinsi", "atCinsi", "raceType", "yasGrubu")).lower()
-    if "arap" in breed_text: track_adjustment *= 1.10
-    projected += track_adjustment
+    # 4) Penetrometre: sadece veri kayıtta gerçekten varsa düzelt.
+    # 3.4-3.6 referans; çok hızlı çimde -1.25 sn/1500 m,
+    # yumuşak çimde +3.5 sn/1500 m orta değerleri kullanılır.
+    if today_surface == "turf":
+        penetrometer = _race_penetrometer(target_race, target_race.get("meta"))
+        if penetrometer is not None:
+            if 3.1 <= penetrometer <= 3.3:
+                projected -= 1.25 * (today_distance / 1500.0)
+            elif 3.8 <= penetrometer <= 4.2:
+                projected += 3.50 * (today_distance / 1500.0)
 
-    penetrometer = None
-    for source_obj in (target_race, meta):
-        for key, value in source_obj.items():
-            if any(token in _kosu_norm(key) for token in ("penetrom", "pistolcumu", "zemindegeri")):
-                penetrometer = _kosu_number(value)
-                if penetrometer is not None: break
-        if penetrometer is not None: break
-    soft_turf = target_surface == "cim" and penetrometer is not None and penetrometer >= 3.7
-    if target_surface == "cim" and penetrometer is not None:
-        if 3.1 <= penetrometer <= 3.3: projected -= 1.25 * target_distance / 1500.0
-        elif 3.8 <= penetrometer <= 4.2: projected += 3.50 * target_distance / 1500.0
-    seconds_per_kg = 0.04 if target_distance <= 1400 else 0.06 if target_distance <= 1900 else 0.08
-    if soft_turf: seconds_per_kg *= 1.20
-    projected += (target_weight - last_weight) * seconds_per_kg
-    return _kosu_format_time(projected) if projected > 0 else "—"
+    # 5) Kilo etkisi: çimde 3.7+ yumuşak zeminde %20 artır.
+    if today_surface == "turf":
+        penetrometer = _race_penetrometer(target_race, target_race.get("meta"))
+        if penetrometer is not None and penetrometer >= 3.7:
+            kg_seconds *= 1.20
 
+    # Arap atlarında pist farkı düzeltmesini %10 artır.
+    breed_text = " ".join(str(horse.get(k, "")) for k in
+                          ("breed", "irk", "ırk", "yasGrubu", "raceType")).lower()
+    if "arap" in breed_text:
+        # Yalnızca pist dönüşümüne uygulanan %10 farkı ayrı tutmak için
+        # mevcut pist düzeltmesinin büyüklüğünü ölçekleriz.
+        # Kilo etkisi bu kuraldan etkilenmez.
+        if "track_adjustment" in locals():
+            projected += track_adjustment * 0.10
+
+    weight_advantage = last_weight - today_weight
+    projected -= weight_advantage * kg_seconds
+    return round(projected, 2)
 
 
 def get_horse_jockey(
@@ -4587,16 +4702,6 @@ else:
     # Geçmiş hesaplarında yalnızca bu tarihten ÖNCEKİ gün ve daha eski
     # yarışlar kullanılmalıdır; aynı gün ve sonraki kayıtlar kullanılmaz.
     selected_race["date"] = selected_date.isoformat()
-
-    # KOŞU SÜRESİ — manuel yeniden analiz dahil, güncel TJK geçmişi geldikten
-    # sonra her at için aynı projeksiyon motorunu çalıştır ve sonucu sakla.
-    # Böylece manuel analiz ile ana tablo farklı veri/hesaplama yolu kullanmaz.
-    for _kosu_horse in horses:
-        if isinstance(_kosu_horse, dict):
-            _kosu_horse["_projected_race_time"] = calculate_projected_race_time(
-                _kosu_horse, selected_race, selected_city, selected_date
-            )
-    selected_race["horses"] = horses
     # BİZİM SKOR'a yalnızca gerçek analizde kullanılan güncel horse listesi
     # gönderilir. Böylece eski state/cache sonucu kullanılmaz.
     _ranking_input = horses if isinstance(horses, list) else []
@@ -4775,9 +4880,7 @@ else:
             "EİD": display_value(horse.get("bestTime")),
             "Gny": display_value(horse.get("odds")),
             "AGF": get_horse_agf(horse),
-            "KOŞU SÜRESİ": horse.get("_projected_race_time") or calculate_projected_race_time(
-                horse, selected_race, selected_city, selected_date
-            ),
+            "KOŞU SÜRESİ": calculate_projected_race_time(horse, selected_race, selected_city),
             "BİZİM SKOR": (
                 round(float(r["score"]), 2)
                 if r.get("score") is not None else "—"
@@ -4815,19 +4918,6 @@ else:
     # TJK veri modeli ve sıralama mantığı Python tarafında aynen korunur.
     # _horse_index ve _last_surface seçim/render işlemleri için gizli alandır.
     df_grid = df_display.copy()
-    # KOŞU SÜRESİ: düşük süre daha iyidir. En hızlı 4 mavi, en yavaş 3 kırmızı.
-    _kosu_values = [
-        _kosu_time_seconds(v) for v in df_grid["KOŞU SÜRESİ"].tolist()
-    ]
-    _kosu_valid = sorted(v for v in _kosu_values if v is not None)
-    _kosu_rank_map = {}
-    for _idx, _val in enumerate(_kosu_values):
-        if _val is not None:
-            _kosu_rank_map[_idx] = _kosu_valid.index(_val) + 1
-    df_grid["_kosu_suresi_rank"] = [
-        _kosu_rank_map.get(i, 0) for i in range(len(df_grid))
-    ]
-    df_grid["_kosu_suresi_valid_count"] = len(_kosu_valid)
     df_grid["_race_finish"] = df["_race_finish"].values
     df_grid["_horse_index"] = df["_horse_index"].values
     df_grid["_last_surface"] = [
@@ -5463,7 +5553,7 @@ else:
             span.style.whiteSpace = 'nowrap';
             span.style.textOverflow = 'clip';
             span.style.textAlign = 'left';
-            span.style.color = '#138a36';
+            span.style.color = '#1677d2';
             span.style.fontWeight = '900';
             span.style.fontSize = '13px';
             this.eGui = span;
@@ -5794,7 +5884,7 @@ else:
         "EİD", width=75, minWidth=65, cellRenderer=eid_renderer, cellClass="ri-eid-cell"
     )
     gb.configure_column("Gny", width=60, minWidth=60, maxWidth=60, resizable=False, cellStyle=JsCode("function(params){return {color:'#00a6b2',fontWeight:'900'};}"), cellClass="ri-left-centered-cell")
-    gb.configure_column("AGF", width=70, minWidth=70, maxWidth=70, resizable=False, cellRenderer=agf_renderer, cellClass="ri-left-centered-cell")
+    # KOŞU SÜRESİ sütunu, puan renderer tanımlandıktan sonra yapılandırılır.
     # BİZİM SKOR / REYTİNG: aynı renk sıralamasıyla hücre dolgulu çerçeve; GÜNCEL SINIF dairesel.
     # Her sütunda ilk 5 değer koyu yeşilden açık yeşile renklendirilir.
     # GÜNCEL SINIF farkında negatif değer kırmızı, pozitif değer mavi yazılır.
@@ -5837,11 +5927,13 @@ else:
             // BİZİM SKOR: en yüksek 4 mavi tonları, en düşük 3 kırmızı tonları,
             // ortadakiler sarı tonları. Mavi/kırmızı yazı beyaz, sarı siyah.
             // ------------------------------------------------------------
-            if (field === 'BİZİM SKOR') {
-                const sorted = values.slice().sort(function(a,b){ return b-a; });
+            if (field === 'BİZİM SKOR' || field === 'KOŞU SÜRESİ') {
+                // KOŞU SÜRESİ'nde düşük derece daha iyidir; renk mantığı BİZİM SKOR ile aynıdır.
+                const fasterIsBetter = field === 'KOŞU SÜRESİ';
+                const sorted = values.slice().sort(function(a,b){ return fasterIsBetter ? a-b : b-a; });
                 const idx = sorted.indexOf(value);
                 const rankHigh = idx + 1;
-                const sortedAsc = values.slice().sort(function(a,b){ return a-b; });
+                const sortedAsc = values.slice().sort(function(a,b){ return fasterIsBetter ? b-a : a-b; });
                 const rankLow = sortedAsc.indexOf(value) + 1;
 
                 if (rankHigh <= Math.min(4, sorted.length)) {
@@ -5955,10 +6047,15 @@ else:
                 }
             }
 
-            const scoreText = String(params.value == null ? '' : params.value);
+            let scoreText = String(params.value == null ? '' : params.value);
+            if (field === 'KOŞU SÜRESİ' && isFinite(value)) {
+                const mins = Math.floor(value / 60);
+                const remain = (value - mins * 60).toFixed(2);
+                scoreText = mins > 0 ? (mins + '.' + remain.padStart(5, '0')) : remain;
+            }
             const digits = scoreText.replace(/[^0-9]/g, '').length;
             const fontSize = digits >= 6 ? 13 : (digits >= 5 ? 14 : 15);
-            const isScoreCell = field === 'BİZİM SKOR' || field === 'REYTİNG';
+            const isScoreCell = field === 'BİZİM SKOR' || field === 'REYTİNG' || field === 'KOŞU SÜRESİ';
             const badge = document.createElement('span');
             badge.textContent = scoreText;
             badge.style.display = 'flex';
@@ -5999,63 +6096,16 @@ else:
     }
     """)
 
-    _kosu_suresi_renderer = JsCode(r"""
-    class {
-        init(params) {
-            const root = document.createElement('div');
-            root.style.width = '100%';
-            root.style.height = '100%';
-            root.style.minHeight = '30px';
-            root.style.display = 'flex';
-            root.style.alignItems = 'center';
-            root.style.justifyContent = 'center';
-            root.style.boxSizing = 'border-box';
-            const text = String(params.value == null ? '' : params.value);
-            const rank = Number(params.data && params.data._kosu_suresi_rank || 0);
-            const count = Number(params.data && params.data._kosu_suresi_valid_count || 0);
-            const badge = document.createElement('span');
-            badge.textContent = text;
-            badge.style.display = 'flex';
-            badge.style.width = '100%';
-            badge.style.minHeight = '30px';
-            badge.style.alignItems = 'center';
-            badge.style.justifyContent = 'center';
-            badge.style.boxSizing = 'border-box';
-            badge.style.border = '3px solid #c99618';
-            badge.style.borderRadius = '4px';
-            badge.style.fontWeight = '900';
-            badge.style.fontSize = '13px';
-            badge.style.whiteSpace = 'nowrap';
-            if (rank > 0 && count > 0) {
-                if (rank <= Math.min(4, count)) {
-                    const colors = ['#063b73','#0a4f96','#1769aa','#4b8fc9'];
-                    badge.style.background = colors[rank - 1] || colors[3];
-                    badge.style.borderColor = '#052f5f';
-                    badge.style.color = '#fff';
-                } else if (rank > count - Math.min(3, count)) {
-                    const slowRank = count - rank + 1;
-                    const colors = ['#8b0000','#b22222','#dc4b4b'];
-                    badge.style.background = colors[Math.min(2, slowRank - 1)];
-                    badge.style.borderColor = '#6f0000';
-                    badge.style.color = '#fff';
-                } else {
-                    badge.style.background = '#f3c84b';
-                    badge.style.color = '#111';
-                }
-            } else {
-                badge.style.background = '#e8e8e8';
-                badge.style.color = '#555';
-                badge.style.borderColor = '#aaa';
-            }
-            root.appendChild(badge);
-            this.eGui = root;
-        }
-        getGui() { return this.eGui; }
-        refresh() { return false; }
-    }
-    """)
-    gb.configure_column("KOŞU SÜRESİ", width=125, minWidth=115,
-                        cellRenderer=_kosu_suresi_renderer,
+    # AGF sütununun eski mavi görünümünü koru; renderer tanımlıydı ancak
+    # ana tablo sütununa bağlanmadığı için varsayılan gri metin görünüyordu.
+    gb.configure_column(
+        "AGF", width=65, minWidth=60, maxWidth=70, resizable=False,
+        cellRenderer=agf_renderer,
+        cellStyle=JsCode("function(params){return {textAlign:'left',padding:'1px 3px'};}"),
+    )
+
+    gb.configure_column("KOŞU SÜRESİ", width=112, minWidth=105, maxWidth=120, resizable=False,
+                        cellRenderer=_score_circle_renderer,
                         cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0'};}"))
     gb.configure_column("BİZİM SKOR", width=120, minWidth=110, cellRenderer=_score_circle_renderer,
                         cellStyle=JsCode("function(params){return {textAlign:'center',padding:'1px 0'};}"))
@@ -6101,8 +6151,6 @@ else:
     gb.configure_column("BU YIL KAZANÇ", width=115, minWidth=100, cellStyle=JsCode("function(params){return {color:'#800020',fontWeight:'900'};}"))
     gb.configure_column("TOPLAM KAZANÇ", width=120, minWidth=105, cellStyle=JsCode("function(params){return {color:'#800020',fontWeight:'900'};}"))
     gb.configure_column("_horse_index", hide=True)
-    gb.configure_column("_kosu_suresi_rank", hide=True)
-    gb.configure_column("_kosu_suresi_valid_count", hide=True)
     gb.configure_column("_last_surface", hide=True)
     gb.configure_column("_last_date", hide=True)
     gb.configure_column("_last_city", hide=True)
