@@ -1185,7 +1185,9 @@ def _track_city_key(value: Any) -> str:
     return ""
 
 def _race_surface_kind(*values: Any) -> str:
-    text = " ".join(str(v or "") for v in values).lower()
+    """TJK geçmiş/program pist adlarını ve tek harfli pist kodlarını çözer."""
+    raw_values = [str(v or "").strip() for v in values if v not in (None, "")]
+    text = " ".join(raw_values).lower()
     text = (text.replace("ı", "i").replace("ş", "s").replace("ğ", "g")
                 .replace("ü", "u").replace("ö", "o").replace("ç", "c"))
     if any(x in text for x in ("sentetik", "polytrack", "tapeta", "synthetic")):
@@ -1194,6 +1196,18 @@ def _race_surface_kind(*values: Any) -> str:
         return "turf"
     if any(x in text for x in ("kum", "dirt")):
         return "dirt"
+
+    # TJK bazı program/geçmiş tablolarında pist türünü yalnızca C/K/S
+    # koduyla verir. Önceki sürüm bu kodları tanımadığı için tüm zorunlu
+    # alanlar dolu olsa bile hesaplamayı sessizce '—' olarak bırakıyordu.
+    for value in raw_values:
+        code = value.strip().upper()
+        if code in ("S", "S."):
+            return "synthetic"
+        if code in ("C", "Ç", "C.", "Ç."):
+            return "turf"
+        if code in ("K", "K."):
+            return "dirt"
     return ""
 
 def _race_penetrometer(*records: Any) -> float | None:
