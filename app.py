@@ -1223,20 +1223,30 @@ def calculate_projected_race_time(
         return "—"
 
     last_time = _race_time_seconds(_first_value(last, [
-        "time", "derece", "Derece", "finishTime", "finish_time", "resultTime"
+        "time", "derece", "Derece", "DERECE", "finishTime",
+        "finish_time", "resultTime", "süre", "Sure"
     ]))
     last_distance = _race_numeric_value(_first_value(last, [
-        "distance", "mesafe", "msf", "Msf"
+        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF", "Msf."
     ]))
-    today_distance_value = (
-        target_race.get("distance") or target_race.get("mesafe")
-        or target_race.get("msf") or (target_race.get("meta") or {}).get("distance")
-    )
+    target_meta = target_race.get("meta") if isinstance(target_race.get("meta"), dict) else {}
+    today_distance_value = _first_value(target_race, [
+        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF", "DISTANCE"
+    ]) or _first_value(target_meta, [
+        "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF"
+    ])
     today_distance = _race_numeric_value(today_distance_value)
     last_weight = _race_numeric_value(_first_value(last, [
-        "weight", "kilo", "siklet", "Sıklet"
+        "weight", "Weight", "WEIGHT", "kilo", "Kilo", "KILO",
+        "siklet", "Siklet", "Sıklet", "SIKLET", "carriedWeight", "carried_weight"
     ]))
-    today_weight = _race_numeric_value(get_horse_weight(horse))
+    today_weight_value = get_horse_weight(horse)
+    if today_weight_value in (None, "", "-", "—"):
+        today_weight_value = _first_value(horse, [
+            "weight", "Weight", "WEIGHT", "kilo", "Kilo", "KILO",
+            "siklet", "Siklet", "Sıklet", "SIKLET"
+        ])
+    today_weight = _race_numeric_value(today_weight_value)
 
     if not all(v is not None for v in
                (last_time, last_distance, today_distance, last_weight, today_weight)):
@@ -1253,15 +1263,25 @@ def calculate_projected_race_time(
     else:
         kg_seconds = 0.08
 
+    last_meta = last.get("meta") if isinstance(last.get("meta"), dict) else {}
     last_surface = _race_surface_kind(
-        _first_value(last, ["surface", "pist", "Pist", "track", "pistTuru", "pistAdi", "pist_adi", "zemin", "zeminTuru", "zemin_turu"])
+        _first_value(last, [
+            "surface", "Surface", "SURFACE", "pist", "Pist", "PIST", "PİST",
+            "track", "pistTuru", "pistAdi", "pist_adi", "PISTADI_TR",
+            "zemin", "zeminTuru", "zemin_turu"
+        ]),
+        _first_value(last_meta, ["surface", "pist", "Pist", "PIST", "zemin"])
     )
     today_surface = _race_surface_kind(
         _first_value(target_race, [
-            "surface", "pist", "Pist", "track", "pistTuru", "pistAdi", "pist_adi", "zemin", "zeminTuru", "zemin_turu"
+            "surface", "Surface", "SURFACE", "pist", "Pist", "PIST", "PİST",
+            "track", "pistTuru", "pistAdi", "pist_adi", "PISTADI_TR",
+            "zemin", "zeminTuru", "zemin_turu"
         ]),
-        _first_value(target_race.get("meta"), ["surface", "pist", "pistAdi", "pist_adi", "zemin", "zeminTuru", "zemin_turu"])
-        if isinstance(target_race.get("meta"), dict) else ""
+        _first_value(target_meta, [
+            "surface", "Surface", "SURFACE", "pist", "Pist", "PIST", "PİST",
+            "pistAdi", "pist_adi", "PISTADI_TR", "zemin", "zeminTuru", "zemin_turu"
+        ])
     )
 
     # Bugünkü pist türü seçili koşu nesnesinde yoksa güvenli şekilde
@@ -1272,10 +1292,12 @@ def calculate_projected_race_time(
     # 3) Hipodrom farkı: iki pist aynı türdeyse verilen tablo katsayılarıyla
     # aynı referansa normalize edilir. Böylece hedef - geçmiş farkı uygulanır.
     last_city = _track_city_key(_first_value(last, [
-        "city", "şehir", "Sehir", "hipodrom", "hipodromAdi", "trackName"
+        "city", "City", "CITY", "şehir", "Sehir", "Şehir",
+        "hipodrom", "Hipodrom", "Hipo", "hipodromAdi", "trackName"
     ]))
     today_city = _track_city_key(target_city or _first_value(target_race, [
-        "city", "şehir", "Sehir", "hipodrom", "hipodromAdi", "trackName"
+        "city", "City", "CITY", "şehir", "Sehir", "Şehir",
+        "hipodrom", "Hipodrom", "Hipo", "hipodromAdi", "trackName"
     ]))
 
     if last_surface == today_surface:
