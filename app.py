@@ -1226,21 +1226,54 @@ def calculate_projected_race_time(
     horse: Dict[str, Any],
     target_race: Dict[str, Any],
     target_city: Any = None,
+    target_date: Any = None,
 ) -> float | str:
     """
     Son koşunun derecesini bugünkü mesafeye taşır; kilo ve pist/hipodrom
-    farklarını düzeltir. Yalnızca _last_race (hedef tarihten önceki son
-    yarış) kullanılır. Dönüşüm katsayıları saniye/100 m'dir.
+    farklarını düzeltir. _last_race yoksa _history içinden hedef tarihten
+    önceki en yeni geçerli dereceli yarış seçilir. Dönüşüm katsayıları saniye/100 m'dir.
     """
-    last = horse.get("_last_race") if isinstance(horse, dict) else None
-    if not isinstance(last, dict) or not isinstance(target_race, dict):
+    if not isinstance(horse, dict) or not isinstance(target_race, dict):
         return "—"
 
-    last_time = _race_time_seconds(_first_value(last, [
+    # _last_race önceden hazırlanmış olsa bile, onu oluşturan dar alan
+    # kontrolü bazı TJK kayıt biçimlerini atlayabiliyor. Gerçek _history
+    # listesinden tarihi çözülebilen ve hedef tarihten ÖNCE olan son dereceyi
+    # burada tekrar, alan adlarına toleranslı biçimde seç.
+    last = horse.get("_last_race")
+    history = horse.get("_history", [])
+    target_dt = _rating_parse_date(target_date) if target_date is not None else None
+    candidates = []
+    if isinstance(history, list):
+        for row in history:
+            if not isinstance(row, dict):
+                continue
+            row_date = _rating_parse_date(_history_value(row, [
+                "date", "tarih", "Tarih", "raceDate", "race_date", "Date"
+            ]))
+            row_time = _history_value(row, [
+                "time", "derece", "Derece", "DERECE", "finishTime",
+                "finish_time", "resultTime", "süre", "Sure", "netTime"
+            ])
+            if row_date is None or row_time in (None, "", "-", "—"):
+                continue
+            if target_dt is not None and row_date >= target_dt:
+                continue
+            if _race_time_seconds(row_time) is None:
+                continue
+            candidates.append((row_date, row))
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        last = candidates[0][1]
+
+    if not isinstance(last, dict):
+        return "—"
+
+    last_time = _race_time_seconds(_history_value(last, [
         "time", "derece", "Derece", "DERECE", "finishTime",
         "finish_time", "resultTime", "süre", "Sure"
     ]))
-    last_distance = _race_numeric_value(_first_value(last, [
+    last_distance = _race_numeric_value(_history_value(last, [
         "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF", "Msf."
     ]))
     target_meta = target_race.get("meta") if isinstance(target_race.get("meta"), dict) else {}
@@ -1250,7 +1283,7 @@ def calculate_projected_race_time(
         "distance", "mesafe", "Mesafe", "MESAFE", "msf", "Msf", "MSF"
     ])
     today_distance = _race_numeric_value(today_distance_value)
-    last_weight = _race_numeric_value(_first_value(last, [
+    last_weight = _race_numeric_value(_history_value(last, [
         "weight", "Weight", "WEIGHT", "kilo", "Kilo", "KILO",
         "siklet", "Siklet", "Sıklet", "SIKLET", "carriedWeight", "carried_weight"
     ]))
@@ -1279,7 +1312,7 @@ def calculate_projected_race_time(
 
     last_meta = last.get("meta") if isinstance(last.get("meta"), dict) else {}
     last_surface = _race_surface_kind(
-        _first_value(last, [
+        _history_value(last, [
             "surface", "Surface", "SURFACE", "pist", "Pist", "PIST", "PİST",
             "track", "pistTuru", "pistAdi", "pist_adi", "PISTADI_TR",
             "zemin", "zeminTuru", "zemin_turu"
@@ -1305,7 +1338,7 @@ def calculate_projected_race_time(
 
     # 3) Hipodrom farkı: iki pist aynı türdeyse verilen tablo katsayılarıyla
     # aynı referansa normalize edilir. Böylece hedef - geçmiş farkı uygulanır.
-    last_city = _track_city_key(_first_value(last, [
+    last_city = _track_city_key(_history_value(last, [
         "city", "City", "CITY", "şehir", "Sehir", "Şehir",
         "hipodrom", "Hipodrom", "Hipo", "hipodromAdi", "trackName"
     ]))
@@ -4894,7 +4927,7 @@ else:
             "EİD": display_value(horse.get("bestTime")),
             "Gny": display_value(horse.get("odds")),
             "AGF": get_horse_agf(horse),
-            "KOŞU SÜRESİ": calculate_projected_race_time(horse, selected_race, selected_city),
+            "KOŞU SÜRESİ": calculate_projected_race_time(horse, selected_race, selected_city, selected_date),
             "BİZİM SKOR": (
                 round(float(r["score"]), 2)
                 if r.get("score") is not None else "—"
